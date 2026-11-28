@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="658" viewBox="0 0 1400 658" role="img" aria-label="3D pipelines">
+<rect width="1400" height="658" fill="#0B1220"/>
+<text x="60" y="74" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="40" fill="#E8EEF7" font-weight="700" text-anchor="start">3D pipelines</text><text x="60" y="106" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="17" fill="#93A4BC" font-weight="400" text-anchor="start">Clean up the splats, reconstruct a textured mesh, rig it, then export. Or render an existing mesh to an image.</text><text x="1340" y="74" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#5B6E8C" font-weight="600" text-anchor="end">ComfyUI-MeesaJarJar</text>
+<text x="60" y="132" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#93A4BC" font-weight="600" text-anchor="start" letter-spacing="0.4">track A · splat PLY in, textured mesh out</text>
+<rect x="60.0" y="150" width="281" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="60.0" y="150" width="5" height="118" rx="2.5" fill="#34D399"/>
+<text x="78.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarLoadSplatPly</text>
+<text x="78.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">load .ply / .splat / .spz</text>
+<text x="78.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#34D399" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">3D-Splat</text>
+<line x1="349.0" y1="209.0" x2="376.0" y2="209.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 385.0 209.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="393.0" y="150" width="281" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="393.0" y="150" width="5" height="118" rx="2.5" fill="#34D399"/>
+<text x="411.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarSplatToMesh</text>
+<text x="411.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">reconstruct + bake texture</text>
+<text x="411.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#34D399" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">3D-Splat</text>
+<line x1="682.0" y1="209.0" x2="709.0" y2="209.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 718.0 209.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="726.0" y="150" width="281" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="726.0" y="150" width="5" height="118" rx="2.5" fill="#FBBF24"/>
+<text x="744.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarUnirig</text>
+<text x="744.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">auto-rig the mesh</text>
+<text x="744.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#FBBF24" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Rig</text>
+<line x1="1015.0" y1="209.0" x2="1042.0" y2="209.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 1051.0 209.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="1059.0" y="150" width="281" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="1059.0" y="150" width="5" height="118" rx="2.5" fill="#A78BFA"/>
+<text x="1077.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarSaveGLB</text>
+<text x="1077.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">write .glb</text>
+<text x="1077.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#A78BFA" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">3D-Mesh</text>
+<text x="60" y="366" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#93A4BC" font-weight="600" text-anchor="start" letter-spacing="0.4">track B · existing mesh in, image out</text>
+<rect x="61.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="61.0" y="384" width="5" height="118" rx="2.5" fill="#A78BFA"/>
+<text x="79.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarLoadMesh</text>
+<text x="79.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">load mesh or splat</text>
+<text x="79.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#A78BFA" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">3D-Mesh</text>
+<line x1="283.0" y1="443.0" x2="310.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 319.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="327.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="327.0" y="384" width="5" height="118" rx="2.5" fill="#A78BFA"/>
+<text x="345.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarOrientMesh</text>
+<text x="345.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">rotate X / Y / Z</text>
+<text x="345.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#A78BFA" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">3D-Mesh</text>
+<line x1="549.0" y1="443.0" x2="576.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 585.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="593.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="593.0" y="384" width="5" height="118" rx="2.5" fill="#A78BFA"/>
+<text x="611.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarUVUnwrap</text>
+<text x="611.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">Blender smart UV</text>
+<text x="611.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#A78BFA" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">3D-Mesh</text>
+<line x1="815.0" y1="443.0" x2="842.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 851.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="859.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="859.0" y="384" width="5" height="118" rx="2.5" fill="#A78BFA"/>
+<text x="877.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarMeshRenderImage</text>
+<text x="877.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">mesh to IMAGE</text>
+<text x="877.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#A78BFA" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">3D-Mesh</text>
+<line x1="1081.0" y1="443.0" x2="1108.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 1117.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="1125.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="1125.0" y="384" width="5" height="118" rx="2.5" fill="#38BDF8"/>
+<text x="1143.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarSaveImage</text>
+<text x="1143.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">save PNGs</text>
+<text x="1143.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#38BDF8" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">IO</text>
+<text x="60" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#4E607C" font-weight="600" text-anchor="start" letter-spacing="0.6">Also in this pack</text>
+<rect x="220" y="546" width="169" height="26" rx="13" fill="#34D399" fill-opacity="0.08" stroke="#34D399" stroke-opacity="0.28"/>
+<text x="232" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarSplatFillLight</text>
+<rect x="398.0" y="546" width="220" height="26" rx="13" fill="#34D399" fill-opacity="0.08" stroke="#34D399" stroke-opacity="0.28"/>
+<text x="410.0" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarUpscaleSplatsAdaptive</text>
+<rect x="626.75" y="546" width="198" height="26" rx="13" fill="#34D399" fill-opacity="0.08" stroke="#34D399" stroke-opacity="0.28"/>
+<text x="638.75" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarSplatAnchorTexture</text>
+<rect x="833.75" y="546" width="184" height="26" rx="13" fill="#A78BFA" fill-opacity="0.08" stroke="#A78BFA" stroke-opacity="0.28"/>
+<text x="845.75" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarPreviewMeshImage</text>
+<rect x="1026.25" y="546" width="176" height="26" rx="13" fill="#34D399" fill-opacity="0.08" stroke="#34D399" stroke-opacity="0.28"/>
+<text x="1038.25" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarSplatToFilePath</text>
+</svg>

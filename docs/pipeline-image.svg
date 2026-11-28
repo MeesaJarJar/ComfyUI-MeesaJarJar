@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="658" viewBox="0 0 1400 658" role="img" aria-label="Sprite pipeline">
+<rect width="1400" height="658" fill="#0B1220"/>
+<text x="60" y="74" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="40" fill="#E8EEF7" font-weight="700" text-anchor="start">Sprite pipeline</text><text x="60" y="106" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="17" fill="#93A4BC" font-weight="400" text-anchor="start">Slice a sheet into sprites, run the pixel-art FX chain, preview the 9-slice tile, save.</text><text x="1340" y="74" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#5B6E8C" font-weight="600" text-anchor="end">ComfyUI-MeesaJarJar</text>
+<text x="60" y="132" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#93A4BC" font-weight="600" text-anchor="start" letter-spacing="0.4">1 · one sheet in, sprites out</text>
+<rect x="61.0" y="150" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="61.0" y="150" width="5" height="118" rx="2.5" fill="#38BDF8"/>
+<text x="79.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.6" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarLoadImagesFromFolder</text>
+<text x="79.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">load sorted batch</text>
+<text x="79.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#38BDF8" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">IO</text>
+<line x1="283.0" y1="209.0" x2="310.0" y2="209.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 319.0 209.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="327.0" y="150" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="327.0" y="150" width="5" height="118" rx="2.5" fill="#FB7185"/>
+<text x="345.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="14.9" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarAutoSegmentImage</text>
+<text x="345.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">cut sprites + masks</text>
+<text x="345.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#FB7185" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Segment</text>
+<line x1="549.0" y1="209.0" x2="576.0" y2="209.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 585.0 209.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="593.0" y="150" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="593.0" y="150" width="5" height="118" rx="2.5" fill="#F472B6"/>
+<text x="611.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="14.9" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarRemoveBackground</text>
+<text x="611.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">alpha from dark px</text>
+<text x="611.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#F472B6" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Image</text>
+<line x1="815.0" y1="209.0" x2="842.0" y2="209.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 851.0 209.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="859.0" y="150" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="859.0" y="150" width="5" height="118" rx="2.5" fill="#F472B6"/>
+<text x="877.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarPixelizeImage</text>
+<text x="877.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">pixel-sprite scale</text>
+<text x="877.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#F472B6" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Image</text>
+<line x1="1081.0" y1="209.0" x2="1108.0" y2="209.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 1117.0 209.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="1125.0" y="150" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="1125.0" y="150" width="5" height="118" rx="2.5" fill="#F472B6"/>
+<text x="1143.0" y="190" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarPaletteReduce</text>
+<text x="1143.0" y="214" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">N-colour palette</text>
+<text x="1143.0" y="252" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#F472B6" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Image</text>
+<text x="60" y="366" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#93A4BC" font-weight="600" text-anchor="start" letter-spacing="0.4">2 · sprite FX, then the 9-slice tile</text>
+<rect x="61.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="61.0" y="384" width="5" height="118" rx="2.5" fill="#F472B6"/>
+<text x="79.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarDither</text>
+<text x="79.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">ordered dither</text>
+<text x="79.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#F472B6" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Image</text>
+<line x1="283.0" y1="443.0" x2="310.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 319.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="327.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="327.0" y="384" width="5" height="118" rx="2.5" fill="#F472B6"/>
+<text x="345.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarOutline</text>
+<text x="345.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">edge outline</text>
+<text x="345.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#F472B6" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Image</text>
+<line x1="549.0" y1="443.0" x2="576.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 585.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="593.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="593.0" y="384" width="5" height="118" rx="2.5" fill="#F472B6"/>
+<text x="611.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarMakeShadow</text>
+<text x="611.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">auto-cropped shadow</text>
+<text x="611.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#F472B6" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Image</text>
+<line x1="815.0" y1="443.0" x2="842.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 851.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="859.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="859.0" y="384" width="5" height="118" rx="2.5" fill="#F472B6"/>
+<text x="877.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJar9SliceViewer</text>
+<text x="877.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">nine-thirds tiling</text>
+<text x="877.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#F472B6" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">Image</text>
+<line x1="1081.0" y1="443.0" x2="1108.0" y2="443.0" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/><path d="M 1117.0 443.0 l -11 -6.5 l 0 13 z" fill="#3B4C68"/>
+<rect x="1125.0" y="384" width="214" height="118" rx="14" fill="#111C2E" stroke="#22304A" stroke-width="1.5" />
+<rect x="1125.0" y="384" width="5" height="118" rx="2.5" fill="#38BDF8"/>
+<text x="1143.0" y="424" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="15" fill="#EDF3FB" font-weight="650" text-anchor="start">JarJarSaveImage</text>
+<text x="1143.0" y="448" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.2" fill="#93A4BC" font-weight="400" text-anchor="start">write PNGs</text>
+<text x="1143.0" y="486" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#38BDF8" font-weight="600" text-anchor="start" letter-spacing="0.5" opacity="0.85">IO</text>
+<path d="M 1232.0 268 L 1232.0 326.0 L 168.0 326.0 L 168.0 375" fill="none" stroke="#3B4C68" stroke-width="2" stroke-linecap="round"/>
+<path d="M 168.0 384 l -6.5 -11 l 13 0 z" fill="#3B4C68"/>
+<text x="60" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#4E607C" font-weight="600" text-anchor="start" letter-spacing="0.6">Also in this pack</text>
+<rect x="220" y="546" width="147" height="26" rx="13" fill="#F472B6" fill-opacity="0.08" stroke="#F472B6" stroke-opacity="0.28"/>
+<text x="232" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarResizeImage</text>
+<rect x="376.25" y="546" width="133" height="26" rx="13" fill="#F472B6" fill-opacity="0.08" stroke="#F472B6" stroke-opacity="0.28"/>
+<text x="388.25" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarTileImage</text>
+<rect x="518.0" y="546" width="162" height="26" rx="13" fill="#F472B6" fill-opacity="0.08" stroke="#F472B6" stroke-opacity="0.28"/>
+<text x="530.0" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarCompareImages</text>
+<rect x="688.75" y="546" width="147" height="26" rx="13" fill="#F472B6" fill-opacity="0.08" stroke="#F472B6" stroke-opacity="0.28"/>
+<text x="700.75" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarIntToString</text>
+<rect x="845.0" y="546" width="184" height="26" rx="13" fill="#38BDF8" fill-opacity="0.08" stroke="#38BDF8" stroke-opacity="0.28"/>
+<text x="857.0" y="564" font-family="Segoe UI Variable, Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="12.5" fill="#B9C8DC" font-weight="500" text-anchor="start">JarJarLoadImageByIndex</text>
+</svg>

@@ -2,6 +2,18 @@
 
 Unified pack merging all JarJar node sets. Base path: `ComfyUI/custom_nodes/ComfyUI-MeesaJarJar/nodes/`.
 
+![ComfyUI-MeesaJarJar](docs/banner.svg)
+
+## Node map
+
+![Node map of the nine node groups](docs/node-map.svg)
+
+## Pipelines
+
+![3D pipelines](docs/pipeline-3d.svg)
+
+![Sprite pipeline](docs/pipeline-image.svg)
+
 ## Audio
 
 | Key | Display | File | Purpose |
