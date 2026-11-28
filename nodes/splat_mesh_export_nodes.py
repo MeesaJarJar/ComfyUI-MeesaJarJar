@@ -29,6 +29,7 @@ from trimesh.visual import TextureVisuals
 from trimesh.visual.material import SimpleMaterial
 
 from .splat_ply_nodes import (
+    _RECONSTRUCTION_MODES,
     ensure_outward_winding,
     load_splat_bytes_as_mesh,
     load_splat_ply_as_mesh,
@@ -214,12 +215,13 @@ class JarJarSplatToMesh(IO.ComfyNode):
             category="JarJar/3D",
             description=(
                 "Load a 3D gaussian splat PLY (from model_3d or file path), "
-                "reconstruct a Poisson mesh, optionally decimate it (quadric "
-                "edge collapse) and bake the splat colors to a real texture "
-                "image (xatlas + rasterize), then save OBJ (with .mtl + "
-                "texture PNG) / GLB / glTF. FBX is not offered: no local "
-                "FBX writer is installed (use Tripo Convert or Blender for "
-                "FBX). Without bake, color is carried as vertex colors only."
+                "reconstruct a mesh (Poisson closed surface by default; "
+                "ball_pivoting / vcg_open keep the scan holes open), optionally "
+                "decimate it (quadric edge collapse) and bake the splat colors to "
+                "a real texture image (xatlas + rasterize), then save OBJ (with "
+                ".mtl + texture PNG) / GLB / glTF. FBX is not offered: no local "
+                "FBX writer is installed (use Tripo Convert or Blender for FBX). "
+                "Without bake, color is carried as vertex colors only."
             ),
             inputs=[
                 # NOTE: file_path stays REQUIRED (with an empty default, so it
@@ -330,6 +332,45 @@ class JarJarSplatToMesh(IO.ComfyNode):
                             "The node already auto-fixes inside-out meshes; use this "
                             "only if a viewer still shows the interior.",
                 ),
+                IO.Int.Input(
+                    "poisson_max_faces",
+                    default=80000,
+                    min=0,
+                    max=4000000,
+                    step=1000,
+                    tooltip="Cap on the Poisson mesh BEFORE this node's own decimation. "
+                            "0 = uncapped, so poisson_depth + target_faces alone decide "
+                            "the detail (depth 10 on a 250k-splat PLY yields ~1.2M faces).",
+                ),
+                # NOTE: appended after poisson_max_faces on purpose. Widget values
+                # map to saved workflows positionally, so new widgets may only ever
+                # be added at the end.
+                IO.Combo.Input(
+                    "reconstruction",
+                    options=list(_RECONSTRUCTION_MODES),
+                    default="poisson",
+                    tooltip="poisson: closed watertight surface (fills holes). "
+                            "ball_pivoting / vcg_open: open surface that keeps the "
+                            "scan's real holes (no invented geometry).",
+                ),
+                IO.Boolean.Input(
+                    "poisson_preclean",
+                    default=False,
+                    tooltip="Poisson only: pre-clean spurious low-density points "
+                            "(pymeshlab preclean). Off = original behaviour.",
+                ),
+                IO.Float.Input(
+                    "poisson_samples_per_node",
+                    default=1.5, min=0.1, max=10.0, step=0.1,
+                    tooltip="Poisson only: pymeshlab samplespernode (1.5 = default). "
+                            "Higher = more detail/noise.",
+                ),
+                IO.Float.Input(
+                    "poisson_point_weight",
+                    default=4.0, min=0.1, max=20.0, step=0.1,
+                    tooltip="Poisson only: pymeshlab pointweight (4.0 = default). "
+                            "Higher = surface hugs the points more closely.",
+                ),
             ],
             outputs=[
                 IO.Custom("TRIMESH").Output(display_name="mesh"),
@@ -345,7 +386,9 @@ class JarJarSplatToMesh(IO.ComfyNode):
             "rotate_x", "rotate_y", "rotate_z", "decimate_enable",
             "target_faces", "preserve_topology", "quality_threshold",
             "flip_faces", "bake_texture", "texture_size", "filename",
-            "output_folder"))
+            "output_folder", "poisson_max_faces", "reconstruction",
+            "poisson_preclean", "poisson_samples_per_node",
+            "poisson_point_weight"))
         model_3d = kwargs.get("model_3d")
         if model_3d is not None:
             try:
@@ -369,7 +412,10 @@ class JarJarSplatToMesh(IO.ComfyNode):
                 decimate_enable=True, target_faces=50000,
                 preserve_topology=True, quality_threshold=0.3,
                 flip_faces=False,
-                bake_texture=True, texture_size=2048) -> IO.NodeOutput:
+                bake_texture=True, texture_size=2048,
+                poisson_max_faces=80000, reconstruction="poisson",
+                poisson_preclean=False, poisson_samples_per_node=1.5,
+                poisson_point_weight=4.0) -> IO.NodeOutput:
         import comfy.model_management as mm
 
         splat_data = None
@@ -401,6 +447,11 @@ class JarJarSplatToMesh(IO.ComfyNode):
             rotate_x=float(rotate_x),
             rotate_y=float(rotate_y),
             rotate_z=float(rotate_z),
+            max_faces=int(poisson_max_faces),
+            reconstruction=reconstruction,
+            poisson_preclean=bool(poisson_preclean),
+            poisson_samples_per_node=float(poisson_samples_per_node),
+            poisson_point_weight=float(poisson_point_weight),
         )
         if splat_data is not None:
             mesh, error = load_splat_bytes_as_mesh(splat_data, **mesh_kwargs)

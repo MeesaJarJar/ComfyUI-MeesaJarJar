@@ -6,6 +6,7 @@ use the menu: `Load` button -> `Load` -> pick the workflow file.
 3. `03_splat_to_mesh.json` - splat PLY -> textured mesh (GLB) + 3D preview + GLB save.
 4. `04_mesh_orient_preview.json` - load mesh -> Orient (rotate_x/y/z) -> 3D preview + image preview + framed camera.
 5. `05_audio_text_utils.json` - audio load/save chain, text list -> save text, range -> list item.
+6. `06_terrain_9slice.json` - seamless grass (256) -> pad to 512 -> inpaint dirt border -> 9-slice sample + save.
 All `EXAMPLE` / `D:\3DCATCHALL\example.ply` paths are placeholders: edit the
 path/folder widgets to point at real files before queueing.
 Workflows 03/04 need a real `.ply` / mesh file and (for 03) pymeshlab + xatlas installed.

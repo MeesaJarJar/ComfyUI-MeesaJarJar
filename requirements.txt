@@ -8,7 +8,7 @@ scipy
 scikit-image
 matplotlib
 # optional:
-pixeloe  # for JarJarPixelizeImage
-pymeshlab  # for splat Poisson meshing + decimation
-xatlas  # for splat texture bake
-open3d  # for textured splat transfer in JarJarLoadMesh
+# pixeloe  # for JarJarPixelizeImage
+# pymeshlab  # for splat Poisson meshing + decimation
+# xatlas  # for splat texture bake
+# open3d  # for textured splat transfer in JarJarLoadMesh

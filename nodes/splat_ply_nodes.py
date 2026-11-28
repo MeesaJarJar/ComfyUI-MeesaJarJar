@@ -31,6 +31,10 @@ log = logging.getLogger("jarjar")
 
 _SH_C0 = 0.28209479177387814  # SH band-0 constant: DC -> base RGB
 
+# Reconstruction modes. "poisson" is the original closed/watertight path;
+# the other two keep scan holes open (no invented geometry across openings).
+_RECONSTRUCTION_MODES = ("poisson", "ball_pivoting", "vcg_open")
+
 
 def _sigmoid(x):
     x = np.clip(x, -30.0, 30.0)
@@ -48,21 +52,39 @@ def _signed_volume(verts, faces):
 
 
 def ensure_outward_winding(mesh, label="mesh"):
-    """Flip face winding if a watertight mesh is inside-out (volume < 0).
+    """Flip face winding when the mesh is inside-out (signed volume < 0).
 
     pymeshlab's point-cloud normals can orient inward, which makes Poisson
     emit inward-wound faces (viewers with backface culling then show the
     interior, lit from the wrong side). Returns True if flipped.
+
+    This does NOT require a watertight mesh: the divergence-theorem volume is
+    still meaningful for a closed-ish surface with small holes, which is what
+    decimation produces. The test is skipped only when the volume is too small
+    relative to the bounding box to be trustworthy (a flat sheet, an open
+    hemisphere, or a genuinely ambiguous shell) -- flipping those blindly would
+    be worse than leaving them alone. `flip_faces` on the node remains the
+    manual override for those cases.
     """
     try:
         if getattr(mesh, "faces", None) is None or len(mesh.faces) == 0:
             return False
-        if not bool(mesh.is_watertight):
+        vol = _signed_volume(mesh.vertices, mesh.faces)
+        ext = np.asarray(getattr(mesh, "extents", [0.0, 0.0, 0.0]), dtype=np.float64)
+        if ext.size != 3:
             return False
-        if _signed_volume(mesh.vertices, mesh.faces) < 0:
+        ref = float(ext[0] * ext[1] * ext[2])
+        if not np.isfinite(ref) or ref <= 0.0:
+            return False
+        if abs(vol) < 0.01 * ref:
+            log.info("%s: winding ambiguous (|volume|=%.6f vs bbox %.6f), left as-is",
+                     label, abs(vol), ref)
+            return False
+        if vol < 0:
             mesh.faces = np.ascontiguousarray(
                 np.asarray(mesh.faces)[:, ::-1])
-            log.info("%s: inside-out winding detected, faces flipped", label)
+            log.info("%s: inside-out winding detected (volume %+.6f), faces flipped",
+                     label, vol)
             return True
     except Exception as e:
         log.warning("%s: winding check failed (%s)", label, e)
@@ -121,49 +143,29 @@ def _read_splat_ply_bytes(data: bytes):
     return _splat_arrays_from_vertex(ply["vertex"].data)
 
 
-def _poisson_via_pymeshlab(xyz, rgba, depth=9, max_points=100000, seed=0):
-    """Reconstruct watertight mesh with pymeshlab. Returns trimesh or raises."""
-    import pymeshlab
-
+def _subsample_points(xyz, rgba, max_points, seed=0):
+    """Deterministic subsample of the reconstruction input. Returns (xyz, rgba)."""
     n = xyz.shape[0]
-    if n > max_points:
+    try:
+        cap = int(max_points or 0)
+    except (TypeError, ValueError):
+        cap = 0
+    if cap > 0 and n > cap:
         rng = np.random.default_rng(seed)
-        keep = rng.choice(n, size=max_points, replace=False)
+        keep = rng.choice(n, size=cap, replace=False)
         xyz = xyz[keep]
         rgba = rgba[keep]
-        n = max_points
-        log.info("Splat PLY poisson: subsampled to %d points", n)
+        log.info("Splat PLY reconstruction: subsampled to %d points", cap)
+    return xyz, rgba
 
-    ms = pymeshlab.MeshSet()
-    ms.add_mesh(pymeshlab.Mesh(vertex_matrix=np.asarray(xyz, dtype=np.float64)))
 
-    ms.compute_normal_for_point_clouds(k=20)
-    ms.generate_surface_reconstruction_screened_poisson(depth=int(depth))
-
-    pm = ms.current_mesh()
-    verts = np.asarray(pm.vertex_matrix(), dtype=np.float32)
-    faces = np.asarray(pm.face_matrix(), dtype=np.int64)
+def _finish_mesh(verts, faces, tree, rgba):
+    """pymeshlab output -> trimesh with nearest-neighbor splat colors. Raises if empty."""
     if verts.shape[0] == 0 or faces.shape[0] == 0:
-        raise RuntimeError("Poisson produced an empty mesh")
-
-    tree = cKDTree(np.asarray(xyz, dtype=np.float64))
+        raise RuntimeError("reconstruction produced an empty mesh")
     _, nn_idx = tree.query(np.asarray(verts, dtype=np.float64), k=1)
     transferred = rgba[nn_idx].copy()
     transferred[:, 3] = 255  # solid mesh surface
-
-    if len(faces) > 200000:
-        log.info("Splat PLY poisson simplifying %d -> ~80k tris", len(faces))
-        ms2 = pymeshlab.MeshSet()
-        ms2.add_mesh(pymeshlab.Mesh(vertex_matrix=np.asarray(verts, dtype=np.float64),
-                                    face_matrix=np.asarray(faces, dtype=np.int32)))
-        ms2.meshing_decimation_quadric_edge_collapse(targetfacenum=80000)
-        sm = ms2.current_mesh()
-        verts = np.asarray(sm.vertex_matrix(), dtype=np.float32)
-        faces = np.asarray(sm.face_matrix(), dtype=np.int64)
-        _, nn_idx = tree.query(np.asarray(verts, dtype=np.float64), k=1)
-        transferred = rgba[nn_idx].copy()
-        transferred[:, 3] = 255
-
     mesh = trimesh.Trimesh(vertices=verts, faces=faces,
                            vertex_colors=transferred, process=True)
     try:
@@ -178,11 +180,108 @@ def _poisson_via_pymeshlab(xyz, rgba, depth=9, max_points=100000, seed=0):
     return mesh
 
 
+def _poisson_via_pymeshlab(xyz, rgba, depth=9, max_points=100000, seed=0,
+                           max_faces=80000, preclean=False,
+                           samples_per_node=1.5, point_weight=4.0):
+    """Reconstruct watertight mesh with pymeshlab. Returns trimesh or raises.
+
+    max_faces caps the pre-decimation Poisson mesh: only simplified when the
+    reconstruction exceeds it, and then simplified down to exactly max_faces.
+    Pass 0 (or None) to keep the full-resolution Poisson mesh, letting the
+    caller's own decimation step decide the final face count.
+    """
+    import pymeshlab
+
+    xyz, rgba = _subsample_points(xyz, rgba, max_points, seed)
+    ms = pymeshlab.MeshSet()
+    ms.add_mesh(pymeshlab.Mesh(vertex_matrix=np.asarray(xyz, dtype=np.float64)))
+
+    ms.compute_normal_for_point_clouds(k=20)
+    ms.generate_surface_reconstruction_screened_poisson(
+        depth=int(depth),
+        preclean=bool(preclean),
+        samplespernode=float(samples_per_node),
+        pointweight=float(point_weight),
+    )
+
+    pm = ms.current_mesh()
+    verts = np.asarray(pm.vertex_matrix(), dtype=np.float32)
+    faces = np.asarray(pm.face_matrix(), dtype=np.int64)
+    if verts.shape[0] == 0 or faces.shape[0] == 0:
+        raise RuntimeError("Poisson produced an empty mesh")
+
+    tree = cKDTree(np.asarray(xyz, dtype=np.float64))
+
+    try:
+        face_cap = int(max_faces or 0)
+    except (TypeError, ValueError):
+        face_cap = 0
+    if face_cap > 0 and len(faces) > face_cap:
+        log.info("Splat PLY poisson simplifying %d -> %d tris", len(faces), face_cap)
+        ms2 = pymeshlab.MeshSet()
+        ms2.add_mesh(pymeshlab.Mesh(vertex_matrix=np.asarray(verts, dtype=np.float64),
+                                    face_matrix=np.asarray(faces, dtype=np.int32)))
+        ms2.meshing_decimation_quadric_edge_collapse(targetfacenum=face_cap)
+        sm = ms2.current_mesh()
+        verts = np.asarray(sm.vertex_matrix(), dtype=np.float32)
+        faces = np.asarray(sm.face_matrix(), dtype=np.int64)
+
+    return _finish_mesh(verts, faces, tree, rgba)
+
+
+def _open_surface_via_pymeshlab(xyz, rgba, mode, max_points=100000, seed=0):
+    """Open-surface reconstruction (ball pivoting / VCG) with pymeshlab.
+
+    Both filters need per-vertex normals, estimated on the point cloud first.
+    Returns trimesh or raises; callers fall back to Poisson on failure.
+    """
+    import pymeshlab
+
+    xyz, rgba = _subsample_points(xyz, rgba, max_points, seed)
+    ms = pymeshlab.MeshSet()
+    ms.add_mesh(pymeshlab.Mesh(vertex_matrix=np.asarray(xyz, dtype=np.float64)))
+    ms.compute_normal_for_point_clouds(k=20)
+
+    if mode == "ball_pivoting":
+        # ballradius=0 -> MeshLab auto-estimates it from the point spacing.
+        ms.generate_surface_reconstruction_ball_pivoting(
+            ballradius=pymeshlab.PureValue(0.0),
+            clustering=20.0,
+            creasethr=90.0,
+            deletefaces=True,
+        )
+    elif mode == "vcg_open":
+        # mergecolor=True enables vertex splatting (VertSplatFlag): the only
+        # rasterization path that works on a face-less point cloud. Without it
+        # VCG rasterizes 0 faces and returns an empty mesh.
+        ms.generate_surface_reconstruction_vcg(
+            voxsize=pymeshlab.PercentageValue(1.0),
+            openresult=True,
+            mergecolor=True,
+            normalsmooth=3,
+        )
+    else:
+        raise ValueError("unknown open reconstruction mode {!r}".format(mode))
+
+    pm = ms.current_mesh()
+    verts = np.asarray(pm.vertex_matrix(), dtype=np.float32)
+    faces = np.asarray(pm.face_matrix(), dtype=np.int64)
+    if verts.shape[0] == 0 or faces.shape[0] < 100:
+        raise RuntimeError("{} produced {} faces".format(mode, len(faces)))
+
+    tree = cKDTree(np.asarray(xyz, dtype=np.float64))
+    return _finish_mesh(verts, faces, tree, rgba)
+
+
 def _mesh_from_splat_arrays(xyz, rgba, label, file_path="", file_name="",
                               opacity_cutoff=0.05, poisson_depth=9,
                               max_points=100000,
-                              rotate_x=0.0, rotate_y=0.0, rotate_z=0.0):
-    """Shared filter -> Poisson -> fallback core. Returns (mesh, error)."""
+                              rotate_x=0.0, rotate_y=0.0, rotate_z=0.0,
+                              max_faces=80000, reconstruction="poisson",
+                              poisson_preclean=False,
+                              poisson_samples_per_node=1.5,
+                              poisson_point_weight=4.0):
+    """Shared filter -> reconstruction -> fallback core. Returns (mesh, error)."""
     n_orig = xyz.shape[0]
     alpha = rgba[:, 3].astype(np.float32) / 255.0
     valid = np.isfinite(xyz).all(axis=1) & (alpha > float(opacity_cutoff))
@@ -198,26 +297,55 @@ def _mesh_from_splat_arrays(xyz, rgba, label, file_path="", file_name="",
         xyz = (np.asarray(xyz, dtype=np.float64) @ R.T).astype(np.float32)
         log.info("Splat PLY rotated: rx=%.1f ry=%.1f rz=%.1f deg",
                  rotate_x, rotate_y, rotate_z)
+
+    mode = str(reconstruction or "poisson").strip().lower()
+    if mode not in _RECONSTRUCTION_MODES:
+        log.warning("Splat PLY %s: unknown reconstruction %r, using poisson",
+                    label, reconstruction)
+        mode = "poisson"
+
     if n < 2000:
-        log.info("Splat PLY: only %d points, skipping Poisson (need 2000+)", n)
+        log.info("Splat PLY: only %d points, skipping reconstruction (need 2000+)", n)
     else:
         try:
             import pymeshlab  # noqa: F401
-            mesh = _poisson_via_pymeshlab(xyz, rgba, depth=poisson_depth,
-                                          max_points=max_points)
-            ensure_outward_winding(mesh, label="Splat PLY {}".format(label))
-            mesh.metadata["file_path"] = file_path
-            mesh.metadata["file_name"] = file_name
-            mesh.metadata["file_format"] = ".ply"
-            mesh.metadata["splat_gaussians"] = n_orig
-            mesh.metadata["splat_vertices"] = n
-            log.info("Splat PLY poisson final: %d verts %d faces with vertex_colors",
-                     len(mesh.vertices), len(mesh.faces))
-            return mesh, ""
         except ImportError:
             log.info("pymeshlab not available, splat PLY loads as point cloud")
-        except Exception as e:
-            log.warning("Splat PLY poisson failed (%s), point-cloud fallback", e)
+        else:
+            mesh = None
+            used_mode = mode
+            if mode != "poisson":
+                try:
+                    mesh = _open_surface_via_pymeshlab(
+                        xyz, rgba, mode, max_points=max_points)
+                except Exception as e:
+                    log.warning("Splat PLY %s: %s reconstruction failed (%s), "
+                                "falling back to poisson", label, mode, e)
+            if mesh is None:
+                used_mode = "poisson"
+                try:
+                    mesh = _poisson_via_pymeshlab(
+                        xyz, rgba, depth=poisson_depth,
+                        max_points=max_points,
+                        max_faces=max_faces,
+                        preclean=poisson_preclean,
+                        samples_per_node=poisson_samples_per_node,
+                        point_weight=poisson_point_weight)
+                except Exception as e:
+                    log.warning("Splat PLY poisson failed (%s), point-cloud fallback", e)
+
+            if mesh is not None:
+                ensure_outward_winding(mesh, label="Splat PLY {}".format(label))
+                mesh.metadata["file_path"] = file_path
+                mesh.metadata["file_name"] = file_name
+                mesh.metadata["file_format"] = ".ply"
+                mesh.metadata["splat_gaussians"] = n_orig
+                mesh.metadata["splat_vertices"] = n
+                mesh.metadata["reconstruction"] = used_mode
+                mesh.metadata["reconstruction_requested"] = mode
+                log.info("Splat PLY %s final: %d verts %d faces with vertex_colors",
+                         used_mode, len(mesh.vertices), len(mesh.faces))
+                return mesh, ""
 
     mesh = trimesh.Trimesh(vertices=np.asarray(xyz, dtype=np.float64),
                            faces=np.zeros((0, 3), dtype=np.int64),
@@ -235,7 +363,11 @@ def _mesh_from_splat_arrays(xyz, rgba, label, file_path="", file_name="",
 
 def load_splat_ply_as_mesh(file_path: str, opacity_cutoff=0.05,
                            poisson_depth=9, max_points=100000,
-                           rotate_x=0.0, rotate_y=0.0, rotate_z=0.0):
+                           rotate_x=0.0, rotate_y=0.0, rotate_z=0.0,
+                           max_faces=80000, reconstruction="poisson",
+                           poisson_preclean=False,
+                           poisson_samples_per_node=1.5,
+                           poisson_point_weight=4.0):
     """Load splat PLY -> (mesh, error_message). Never raises."""
     try:
         xyz, rgba = _read_splat_ply(file_path)
@@ -246,12 +378,20 @@ def load_splat_ply_as_mesh(file_path: str, opacity_cutoff=0.05,
         file_path=file_path, file_name=os.path.basename(file_path),
         opacity_cutoff=opacity_cutoff, poisson_depth=poisson_depth,
         max_points=max_points,
-        rotate_x=rotate_x, rotate_y=rotate_y, rotate_z=rotate_z)
+        rotate_x=rotate_x, rotate_y=rotate_y, rotate_z=rotate_z,
+        max_faces=max_faces, reconstruction=reconstruction,
+        poisson_preclean=poisson_preclean,
+        poisson_samples_per_node=poisson_samples_per_node,
+        poisson_point_weight=poisson_point_weight)
 
 
 def load_splat_bytes_as_mesh(data: bytes, opacity_cutoff=0.05,
                              poisson_depth=9, max_points=100000,
-                             rotate_x=0.0, rotate_y=0.0, rotate_z=0.0):
+                             rotate_x=0.0, rotate_y=0.0, rotate_z=0.0,
+                             max_faces=80000, reconstruction="poisson",
+                             poisson_preclean=False,
+                             poisson_samples_per_node=1.5,
+                             poisson_point_weight=4.0):
     """Load splat PLY from in-memory bytes -> (mesh, error_message). Never raises."""
     try:
         xyz, rgba = _read_splat_ply_bytes(data)
@@ -262,7 +402,11 @@ def load_splat_bytes_as_mesh(data: bytes, opacity_cutoff=0.05,
         file_path="", file_name="model_3d",
         opacity_cutoff=opacity_cutoff, poisson_depth=poisson_depth,
         max_points=max_points,
-        rotate_x=rotate_x, rotate_y=rotate_y, rotate_z=rotate_z)
+        rotate_x=rotate_x, rotate_y=rotate_y, rotate_z=rotate_z,
+        max_faces=max_faces, reconstruction=reconstruction,
+        poisson_preclean=poisson_preclean,
+        poisson_samples_per_node=poisson_samples_per_node,
+        poisson_point_weight=poisson_point_weight)
 
 
 def _mm():
@@ -274,12 +418,14 @@ class JarJarLoadSplatPly(io.ComfyNode):
     """Load a 3D Gaussian Splat PLY (0 faces) as a textured mesh.
 
     Give the full path to a splat PLY (x,y,z,f_dc_*,opacity,scale_*,rot_*).
-    Reconstructs a watertight Poisson mesh (pymeshlab) that keeps the splat
-    colors as vertex_colors, with faces for rigging / UV unwrap / Hunyuan Paint.
-    rotate_x/y/z (degrees, R = Rz @ Ry @ Rx) fix orientation up front, applied
-    to the points before meshing so faces, normals and colors all agree.
-    Without enough points (or if Poisson fails) it returns a colored point cloud
-    Trimesh instead. Outputs TRIMESH compatible with UniRig nodes.
+    Reconstructs a mesh (pymeshlab) that keeps the splat colors as vertex_colors,
+    with faces for rigging / UV unwrap / Hunyuan Paint. `reconstruction` picks
+    poisson (closed, watertight, poisson_max_faces cap), ball_pivoting or
+    vcg_open (both keep the scan holes open). rotate_x/y/z (degrees,
+    R = Rz @ Ry @ Rx) fix orientation up front, applied to the points before
+    meshing so faces, normals and colors all agree. Without enough points (or if
+    reconstruction fails) it returns a colored point cloud Trimesh instead.
+    Outputs TRIMESH compatible with UniRig nodes.
     """
 
     @classmethod
@@ -292,9 +438,10 @@ class JarJarLoadSplatPly(io.ComfyNode):
                 "Load a 3D Gaussian Splat PLY (points only, no faces) and convert it "
                 "to a textured mesh. Base color comes from f_dc (SH DC), alpha from "
                 "sigmoid(opacity). rotate_x/y/z fix orientation before meshing. "
-                "Poisson reconstruction (pymeshlab) produces faces "
-                "for rigging/UV/Hunyuan Paint and preserves color as vertex_colors; "
-                "on failure it falls back to a colored point cloud."
+                "reconstruction=poisson builds a closed watertight surface; "
+                "ball_pivoting / vcg_open keep the scan's holes open instead. Colors "
+                "are preserved as vertex_colors; on failure it falls back to a "
+                "colored point cloud."
             ),
             inputs=[
                 io.String.Input(
@@ -351,6 +498,51 @@ class JarJarLoadSplatPly(io.ComfyNode):
                     step=1.0,
                     tooltip="Rotate degrees about Z, applied to points before meshing. Order: Rz @ Ry @ Rx.",
                 ),
+                io.Int.Input(
+                    "poisson_max_faces",
+                    default=80000,
+                    min=0,
+                    max=4000000,
+                    step=1000,
+                    tooltip="Cap on the Poisson mesh before any later decimation. "
+                            "0 = uncapped (keep full depth resolution).",
+                ),
+                # NOTE: appended after poisson_max_faces on purpose. Saved
+                # workflows map widget values positionally, so new widgets may
+                # only ever be added at the end.
+                io.Combo.Input(
+                    "reconstruction",
+                    options=list(_RECONSTRUCTION_MODES),
+                    default="poisson",
+                    tooltip="poisson: closed watertight surface (fills holes). "
+                            "ball_pivoting / vcg_open: open surface that keeps the "
+                            "scan's real holes (no invented geometry).",
+                ),
+                io.Boolean.Input(
+                    "poisson_preclean",
+                    default=False,
+                    tooltip="Poisson only: pre-clean spurious low-density points "
+                            "(pymeshlab preclean). Off = original behaviour.",
+                ),
+                io.Float.Input(
+                    "poisson_samples_per_node",
+                    default=1.5,
+                    min=0.1,
+                    max=10.0,
+                    step=0.1,
+                    tooltip="Poisson only: samples per octree node (pymeshlab "
+                            "samplespernode, 1.5 = default). Higher = more detail/noise.",
+                ),
+                io.Float.Input(
+                    "poisson_point_weight",
+                    default=4.0,
+                    min=0.1,
+                    max=20.0,
+                    step=0.1,
+                    tooltip="Poisson only: interpolation weight of the samples "
+                            "(pymeshlab pointweight, 4.0 = default). Higher = "
+                            "surface hugs the points more closely.",
+                ),
             ],
             outputs=[
                 io.Custom("TRIMESH").Output(display_name="mesh"),
@@ -363,12 +555,19 @@ class JarJarLoadSplatPly(io.ComfyNode):
         if file_path and os.path.exists(file_path):
             return (os.path.getmtime(file_path), kwargs.get("opacity_cutoff"),
                     kwargs.get("poisson_depth"), kwargs.get("max_points"),
-                    kwargs.get("rotate_x"), kwargs.get("rotate_y"), kwargs.get("rotate_z"))
+                    kwargs.get("rotate_x"), kwargs.get("rotate_y"),
+                    kwargs.get("rotate_z"), kwargs.get("poisson_max_faces"),
+                    kwargs.get("reconstruction"),
+                    kwargs.get("poisson_preclean"),
+                    kwargs.get("poisson_samples_per_node"),
+                    kwargs.get("poisson_point_weight"))
         return file_path
 
     @classmethod
     def execute(cls, file_path, opacity_cutoff=0.05, poisson_depth=9, max_points=100000,
-                rotate_x=0.0, rotate_y=0.0, rotate_z=0.0):
+                rotate_x=0.0, rotate_y=0.0, rotate_z=0.0, poisson_max_faces=80000,
+                reconstruction="poisson", poisson_preclean=False,
+                poisson_samples_per_node=1.5, poisson_point_weight=4.0):
         file_path = (file_path or "").strip()
         if not file_path:
             raise ValueError("File path cannot be empty. Provide the full absolute path to a splat PLY file.")
@@ -390,6 +589,11 @@ class JarJarLoadSplatPly(io.ComfyNode):
             rotate_x=float(rotate_x),
             rotate_y=float(rotate_y),
             rotate_z=float(rotate_z),
+            max_faces=int(poisson_max_faces),
+            reconstruction=reconstruction,
+            poisson_preclean=bool(poisson_preclean),
+            poisson_samples_per_node=float(poisson_samples_per_node),
+            poisson_point_weight=float(poisson_point_weight),
         )
         if mesh is None:
             raise ValueError("Failed to load splat PLY: {}".format(error))

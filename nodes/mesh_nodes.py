@@ -4,6 +4,7 @@
 """
 
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -129,6 +130,7 @@ class JarJarUVUnwrap:
             trimesh.export(temp_input_path, file_type='glb')
             log.info("Saved temporary input mesh to: %s", temp_input_path)
 
+            angle_limit_rad = math.radians(angle_limit)
             blender_script = f"""
 import bpy
 import sys
@@ -160,9 +162,9 @@ try:
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.mesh.select_all(action='SELECT')
 
-        print(f"Applying Smart UV Project (angle_limit={{angle_limit}}, island_margin={{island_margin}})...")
+        print(f"Applying Smart UV Project (angle_limit={angle_limit} deg / {angle_limit_rad:.6f} rad, island_margin={island_margin})...")
         bpy.ops.uv.smart_project(
-            angle_limit={angle_limit},
+            angle_limit={angle_limit_rad},
             island_margin={island_margin},
             area_weight=0.0,
             correct_aspect=True,

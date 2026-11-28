@@ -65,6 +65,7 @@ Unified pack merging all JarJar node sets. Base path: `ComfyUI/custom_nodes/Comf
 | JarJarPreviewMesh | JarJar: Preview Mesh | `nodes/mesh_preview_nodes.py` | View TRIMESH/file in 3D viewport, passthrough. |
 | JarJarFrameCamera | JarJar: Frame Camera on Mesh | `nodes/mesh_preview_nodes.py` | Build camera framing a TRIMESH. |
 | JarJarPreviewMeshImage | JarJar: Preview Mesh (Image) | `nodes/mesh_preview_nodes.py` | Render shaded orthographic IMAGE views. |
+| JarJarMeshRenderImage | JarJar: Render Mesh Image | `nodes/mesh_render_image_nodes.py` | Render a TRIMESH to an IMAGE. |
 | JarJarOrientMesh | JarJar: Orient Mesh | `nodes/orient_mesh.py` | Rotate mesh about X/Y/Z degrees. |
 | JarJarSplatToMesh | JarJar: Splat PLY to Textured Mesh | `nodes/splat_mesh_export_nodes.py` | Reconstruct textured mesh from splat PLY. |
 | JarJarSplatToFilePath | JarJar: Splat to File + Path | `nodes/splat_path_nodes.py` | Write SPLAT to file, return path. |
