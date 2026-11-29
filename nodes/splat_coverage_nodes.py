@@ -307,7 +307,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                 IO.Float.Input("target_coverage", default=0.95, min=0.5, max=1.0, step=0.01,
                                tooltip="Target fraction of potentially visible surface. If the candidate ceiling is lower, the planner covers the ceiling and reports it."),
                 IO.Int.Input("max_views", default=80, min=1, max=200, step=1,
-                             tooltip="Maximum total views, including the 15-view baseline."),
+                             tooltip="Maximum total views. If this is below the baseline count, the turntable is skipped and every view is chosen for coverage."),
                 IO.Int.Input("initial_azimuths", default=5, min=0, max=16, step=1, advanced=True,
                              tooltip="Baseline turntable: azimuths per elevation ring. 0 = no static baseline; every camera is chosen for coverage."),
                 IO.Float.Input("min_camera_distance", default=0.70, min=0.0, max=2.0, step=0.05, advanced=True,
@@ -388,7 +388,8 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
         orbit_r = (0.5 * extent) / math.tan(math.radians(fov) / 2.0) * 1.15
         initial = _orbit(center, orbit_r, int(initial_azimuths), [-10, 15, 40])
         if len(initial) > max_views:
-            initial = initial[:max_views]
+            # no room for a turntable: let the coverage planner choose every view
+            initial = []
         covered = torch.zeros(nv, dtype=torch.bool, device=dev)
         tol = max(0.004, pitch * 0.5)
         for eye, target in initial:

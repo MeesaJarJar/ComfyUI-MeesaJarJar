@@ -114,7 +114,8 @@ surface-targeted rings, and free-space interior cameras. There is no fixed camer
 - `ply_path` — splat PLY, absolute or relative to the output folder.
 - `target_coverage` — target fraction of **potentially visible** surface, default `0.95`. If the
   candidate ceiling is lower, the planner covers the ceiling and reports it.
-- `max_views` — total views including the 15-view baseline.
+- `max_views` — total views. If this is below the baseline count, the turntable is skipped and
+  every view is chosen for coverage.
 - `initial_azimuths` — baseline turntable density; `0` disables the turntable and lets the planner
   choose every camera from coverage alone.
 - `min_camera_distance` — minimum distance as a fraction of the bbox diagonal (default `0.70`).
@@ -138,6 +139,28 @@ surface-targeted rings, and free-space interior cameras. There is no fixed camer
 Chest test: 17 views, **97.2% overall** and **100% of potentially visible voxels**; 8.1% earlier
 "unreachable" was a candidate-set limit, not a physical one. Connect `images` to `Save Image` or
 straight into your multi-view generator.
+
+#### Camera placement
+
+- **Baseline views** (when `initial_azimuths > 0`): 5 azimuths x 3 elevations
+  (`-10, 15, 40` degrees), auto-framed at
+  `distance = 0.5 * bbox_diagonal / tan(fov/2) * 1.15`, aimed at the bbox center. No roll and no
+  per-view zoom; the FOV is fixed.
+- **If `max_views` is below the baseline count**, the baseline is skipped entirely. All views are
+  chosen by coverage.
+- **Planned views** come from an arbitrary candidate pool:
+  - exterior orbit (24 azimuths x 6 elevations),
+  - surface-normal cameras aimed at uncovered voxels (both sides, several distances),
+  - surface-targeted rings around uncovered clusters,
+  - free-space interior cameras aimed at the nearest uncovered voxel.
+- Each candidate is rendered through a depth pass and scored by **new surface voxels covered**.
+  A greedy set cover picks the highest-gain camera, adds it, and repeats until the target or
+  `max_views`.
+- `min_camera_distance` pushes a candidate away from its target to keep it object-framed; `0`
+  permits close-up/interior views. FOV and roll are fixed; cameras always look at their target.
+
+With `max_views = 6` and `initial_azimuths = 5`, the baseline is skipped and the six cameras are
+the six highest-coverage candidates — on the chest that reaches **96.4%** without a turntable.
 
 ## Rig
 
