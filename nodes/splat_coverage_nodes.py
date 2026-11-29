@@ -343,32 +343,34 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
         dev = comfy.model_management.get_torch_device()
         rng = np.random.default_rng(0)
         s = _load_ply(ply_path)
-        keep, eff = _surface_filter(s, min_opacity)
-        xyz = s["xyz"][keep]
-        scale = s["scale"][keep]
-        rot = s["rot"][keep]
-        opacity = s["opacity"][keep]
-        sh = s["sh"][keep]
+        audit_keep, eff = _surface_filter(s, min_opacity)
+        a_xyz = s["xyz"][audit_keep]
+        a_scale = s["scale"][audit_keep]
+        a_rot = s["rot"][audit_keep]
+        a_opacity = s["opacity"][audit_keep]
+        a_sh = s["sh"][audit_keep]
         # planner works in world space (three.js Y-up); the renderer consumes splat frame
-        world = xyz * np.array([1.0, -1.0, -1.0], np.float32)
-        reff = eff[keep]
+        world = a_xyz * np.array([1.0, -1.0, -1.0], np.float32)
+        reff = eff[audit_keep]
 
         bbox = world.max(0) - world.min(0)
         extent = float(np.linalg.norm(bbox))
         pitch = float(voxel_size) if voxel_size > 0 else max(extent / 100.0, 1e-4)
         pvs = _pvs_mask(world, pitch)
-        world, reff, sh = world[pvs], reff[pvs], sh[pvs]
-        # keep render arrays aligned with the PVS filter
-        idx_pvs = np.flatnonzero(keep)[pvs]
-        xyz = s["xyz"][idx_pvs]
-        scale = s["scale"][idx_pvs]
-        rot = s["rot"][idx_pvs]
-        opacity = s["opacity"][idx_pvs]
-        sh = s["sh"][idx_pvs]
-        col = np.clip(0.5 + _C0 * sh[:, 0, :], 0, 1)
+        # audit uses the potentially visible shell only
+        world, reff, a_sh = world[pvs], reff[pvs], a_sh[pvs]
+        col = np.clip(0.5 + _C0 * a_sh[:, 0, :], 0, 1)
         pp, cc, rr, nv = _voxelize(world, col, np.maximum(reff * 2.0, pitch * 0.55), pitch)
         if nv == 0:
             raise ValueError("No potentially visible surface voxels (try lower min_opacity).")
+
+        # render uses the full splat set (minus near-transparent noise), not the audit shell
+        render_keep = np.isfinite(s["xyz"]).all(1) & (s["opacity"] > 0.01)
+        r_xyz = s["xyz"][render_keep]
+        r_scale = s["scale"][render_keep]
+        r_rot = s["rot"][render_keep]
+        r_opacity = s["opacity"][render_keep]
+        r_sh = s["sh"][render_keep]
 
         center = ((pp.min(0) + pp.max(0)) / 2).astype(np.float32)
         kd = cKDTree(world)
@@ -421,12 +423,12 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
 
         # render every selected view with the core anisotropic splat rasterizer
         bg = tuple(int(background.lstrip("#")[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
-        rgb = np.clip(0.5 + _C0 * sh[:, 0, :], 0, 1).astype(np.float32)
-        xyz_t = torch.from_numpy(np.ascontiguousarray(xyz)).float().to(dev)
+        rgb = np.clip(0.5 + _C0 * r_sh[:, 0, :], 0, 1).astype(np.float32)
+        xyz_t = torch.from_numpy(np.ascontiguousarray(r_xyz)).float().to(dev)
         rgb_t = torch.from_numpy(np.ascontiguousarray(rgb)).float().to(dev)
-        op_t = torch.from_numpy(np.ascontiguousarray(opacity)).float().to(dev)
-        sc_t = torch.from_numpy(np.ascontiguousarray(scale)).float().to(dev)
-        rot_t = torch.from_numpy(np.ascontiguousarray(rot)).float().to(dev)
+        op_t = torch.from_numpy(np.ascontiguousarray(r_opacity)).float().to(dev)
+        sc_t = torch.from_numpy(np.ascontiguousarray(r_scale)).float().to(dev)
+        rot_t = torch.from_numpy(np.ascontiguousarray(r_rot)).float().to(dev)
         cams = initial + [(np.array(p["eye"]), np.array(p["target"])) for p in planned]
         images, meta = [], []
         pbar = comfy.utils.ProgressBar(len(cams))
@@ -446,6 +448,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
             "ply_path": ply_path,
             "points_total": int(len(s["xyz"])),
             "points_visible": int(len(world)),
+            "points_rendered": int(len(r_xyz)),
             "voxel_size": pitch,
             "voxels": nv,
             "initial_views": len(initial),
