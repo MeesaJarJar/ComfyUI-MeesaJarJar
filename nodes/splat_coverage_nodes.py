@@ -296,7 +296,8 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                 "Load a gaussian-splat PLY, audit surface visibility, then add cameras until "
                 "95% of the potentially visible surface is covered (or the candidate ceiling is "
                 "reached). Renders every selected view with ComfyUI's anisotropic gaussian "
-                "rasterizer. Outputs an RGB or RGBA IMAGE batch plus coverage/camera JSON."
+                "rasterizer. Outputs an RGB/RGBA IMAGE batch, a 10% ghost + red missed-surface "
+                "overlay batch, and coverage/camera JSON."
             ),
             inputs=[
                 IO.String.Input("ply_path", default="", multiline=False,
@@ -331,6 +332,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
             ],
             outputs=[
                 IO.Image.Output(display_name="images"),
+                IO.Image.Output(display_name="missed_images"),
                 IO.String.Output(display_name="coverage_json"),
                 IO.Int.Output(display_name="view_count"),
                 IO.Float.Output(display_name="final_coverage"),
@@ -427,8 +429,23 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                 break
         final_cov = float(covered.float().mean())
         reach_cov = final_cov / max(union_frac, 1e-9)
-        log.info("Splat coverage: %d views, %.1f%% overall, %.1f%% reachable",
-                 len(initial) + len(planned), final_cov * 100, reach_cov * 100)
+        missed = ~covered.cpu().numpy()
+        missed_idx = np.flatnonzero(missed)
+        log.info("Splat coverage: %d views, %.1f%% overall, %.1f%% reachable, %d missed voxels",
+                 len(initial) + len(planned), final_cov * 100, reach_cov * 100,
+                 len(missed_idx))
+
+        # red missed-surface splats, rendered as a second layer over a 10% ghost
+        m_xyz = (pp[missed_idx] * np.array([1.0, -1.0, -1.0], np.float32)) if len(missed_idx) else np.zeros((0, 3), np.float32)
+        m_scale = np.maximum(rr[missed_idx] * 0.5, pitch * 0.25).astype(np.float32) if len(missed_idx) else np.zeros(0, np.float32)
+        m_scale = np.repeat(m_scale[:, None], 3, axis=1)
+        m_rot = np.tile(np.array([1.0, 0.0, 0.0, 0.0], np.float32), (len(missed_idx), 1))
+        m_rgb = np.tile(np.array([0.95, 0.18, 0.12], np.float32), (len(missed_idx), 1))
+        m_xyz_t = torch.from_numpy(m_xyz).float().to(dev)
+        m_scale_t = torch.from_numpy(m_scale).float().to(dev)
+        m_rot_t = torch.from_numpy(m_rot).float().to(dev)
+        m_rgb_t = torch.from_numpy(m_rgb).float().to(dev)
+        m_op_t = torch.ones(len(missed_idx), device=dev, dtype=torch.float32)
 
         # render every selected view with the core anisotropic splat rasterizer
         bg = (0.0, 0.0, 0.0) if transparent else tuple(
@@ -440,7 +457,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
         sc_t = torch.from_numpy(np.ascontiguousarray(r_scale)).float().to(dev)
         rot_t = torch.from_numpy(np.ascontiguousarray(r_rot)).float().to(dev)
         cams = initial + [(np.array(p["eye"]), np.array(p["target"])) for p in planned]
-        images, meta = [], []
+        images, missed_images, meta = [], [], []
         pbar = comfy.utils.ProgressBar(len(cams))
         for eye, target in cams:
             cam = _lookat_camera_info(eye, target, fov, dev)
@@ -452,11 +469,22 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                 rgb_out = img / a.clamp_min(1e-4)  # unpremultiply the black-background render
                 img = torch.cat([rgb_out.clamp(0, 1), a], dim=-1)
             images.append(img)
+
+            ghost = (img[..., :3] * 0.12).clone()
+            if len(missed_idx):
+                red, _ = _render_gaussian(
+                    m_xyz_t, m_rgb_t, m_op_t, m_scale_t, m_rot_t, int(width), int(height),
+                    1.0, (0.0, 0.0, 0.0), cam, sharpen=1.0)
+                redm = red.max(dim=-1).values > 0.15
+                ghost[redm] = 0.82 * red[redm] + 0.18 * ghost[redm]
+            missed_images.append(ghost.clamp(0, 1))
+
             meta.append({"eye": [float(x) for x in eye],
                          "target": [float(x) for x in target],
                          "fov": float(fov)})
             pbar.update(1)
         imgs = torch.stack(images).float().cpu()
+        missed_imgs = torch.stack(missed_images).float().cpu()
 
         report = {
             "ply_path": ply_path,
@@ -476,9 +504,11 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
             "goal_coverage": min(float(target_coverage), union_frac),
             "transparent": bool(transparent),
             "render_min_opacity": float(render_min_opacity),
+            "missed_voxels": int(len(missed_idx)),
+            "missed_fraction": float(len(missed_idx) / max(nv, 1)),
             "camera_info": meta,
         }
-        return IO.NodeOutput(imgs, json.dumps(report, indent=2),
+        return IO.NodeOutput(imgs, missed_imgs, json.dumps(report, indent=2),
                              len(cams), final_cov)
 
 

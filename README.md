@@ -129,6 +129,7 @@ surface-targeted rings, and free-space interior cameras. There is no fixed camer
   `2–4` = crisper texture; high values look hard.
 - `voxel_size` — `0` = auto (bbox diagonal / 100).
 - Outputs: `images` (IMAGE batch, one per selected view; RGB, or RGBA when `transparent` is on),
+  `missed_images` (same views as a 10% ghost with global never-seen surface samples in red),
   `coverage_json` (coverage, camera `eye`/`target`, per-view gains), `view_count`,
   `final_coverage`.
 - Every image is rendered with ComfyUI's anisotropic splat rasterizer (`Render Splat` core), not a
