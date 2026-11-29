@@ -121,6 +121,12 @@ surface-targeted rings, and free-space interior cameras. There is no fixed camer
   Keeps views object-framed; `0` allows inside/close-up cameras.
 - `transparent` — output RGBA with a transparent background. The node renders over black,
   unpremultiplies by the splat coverage, and writes alpha. `Save Image` preserves it.
+- `render_opacity_cutoff` — cull splats below this opacity from the **final render** (default
+  `0.01`; raise to remove faint haze). The coverage audit still uses `min_opacity`.
+- `splat_size` — multiplier on each projected Gaussian footprint. `1.0` = physical; `0.7–0.9` =
+  smaller/crisper; above `1` = softer/fuller.
+- `splat_sharpness` — bias overlapping splats toward the nearest one. `1.0` = physical blend;
+  `2–4` = crisper texture; high values look hard.
 - `voxel_size` — `0` = auto (bbox diagonal / 100).
 - Outputs: `images` (IMAGE batch, one per selected view; RGB, or RGBA when `transparent` is on),
   `coverage_json` (coverage, camera `eye`/`target`, per-view gains), `view_count`,

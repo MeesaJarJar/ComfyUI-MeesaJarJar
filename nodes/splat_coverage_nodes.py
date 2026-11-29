@@ -319,8 +319,15 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                 IO.Color.Input("background", default="#000000"),
                 IO.Boolean.Input("transparent", default=False,
                                  tooltip="Render RGBA with a transparent background. Save Image preserves the alpha channel."),
-                IO.Float.Input("splat_scale", default=1.0, min=0.1, max=5.0, step=0.05, advanced=True),
-                IO.Float.Input("sharpen", default=2.0, min=1.0, max=8.0, step=0.5, advanced=True),
+                IO.Float.Input("render_min_opacity", display_name="render_opacity_cutoff",
+                               default=0.01, min=0.0, max=0.5, step=0.01,
+                               tooltip="Cull splats below this opacity from the final render. 0.01 keeps almost everything; raise to remove faint haze/floaters."),
+                IO.Float.Input("splat_scale", display_name="splat_size",
+                               default=1.0, min=0.1, max=5.0, step=0.05,
+                               tooltip="Multiplier on each projected Gaussian footprint. 1.0 = physical; 0.7-0.9 = smaller/crisper; above 1 = softer/fuller."),
+                IO.Float.Input("sharpen", display_name="splat_sharpness",
+                               default=2.0, min=1.0, max=8.0, step=0.5,
+                               tooltip="Bias overlapping splats toward the nearest one. 1.0 = physical blend; 2-4 = crisper texture; very high values look hard."),
             ],
             outputs=[
                 IO.Image.Output(display_name="images"),
@@ -333,7 +340,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
     @classmethod
     def execute(cls, ply_path, width, height, target_coverage, max_views,
                 initial_azimuths, min_camera_distance, voxel_size, fov, min_opacity, audit_res,
-                background, transparent, splat_scale, sharpen) -> IO.NodeOutput:
+                background, transparent, render_min_opacity, splat_scale, sharpen) -> IO.NodeOutput:
         ply_path = (ply_path or "").strip().strip('"').strip("'")
         if not ply_path:
             raise ValueError("JarJarSplatCoverageViews needs a ply_path.")
@@ -367,7 +374,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
             raise ValueError("No potentially visible surface voxels (try lower min_opacity).")
 
         # render uses the full splat set (minus near-transparent noise), not the audit shell
-        render_keep = np.isfinite(s["xyz"]).all(1) & (s["opacity"] > 0.01)
+        render_keep = np.isfinite(s["xyz"]).all(1) & (s["opacity"] > float(render_min_opacity))
         r_xyz = s["xyz"][render_keep]
         r_scale = s["scale"][render_keep]
         r_rot = s["rot"][render_keep]
@@ -468,6 +475,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
             "target_coverage": float(target_coverage),
             "goal_coverage": min(float(target_coverage), union_frac),
             "transparent": bool(transparent),
+            "render_min_opacity": float(render_min_opacity),
             "camera_info": meta,
         }
         return IO.NodeOutput(imgs, json.dumps(report, indent=2),
