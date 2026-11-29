@@ -205,6 +205,83 @@ def _rep_normals(world, kd, pp, k=16):
     return evec[:, :, 0].astype(np.float32)
 
 
+def _random_group(pp, center, extent, orbit_r, kd, rng, count, min_dist):
+    """A randomized but spatially stratified group of valid cameras."""
+    mn, mx = pp.min(0), pp.max(0)
+    cams = []
+    n_orbit = max(1, min(count, int(round(count * 0.65))))
+    offset = rng.uniform(0, 2 * math.pi)
+
+    # randomized ring: one camera per azimuth sector, random elevation/radius
+    for j in range(n_orbit):
+        for _attempt in range(40):
+            az = offset + 2 * math.pi * j / n_orbit + rng.normal(0, 0.14)
+            el = math.radians(rng.uniform(-20, 75))
+            rad = orbit_r * rng.uniform(0.85, 1.45)
+            eye = center + rad * np.array([
+                math.cos(el) * math.sin(az), math.sin(el),
+                math.cos(el) * math.cos(az)])
+            target = center.copy()
+            if kd.query(eye)[0] >= 0.02 * extent:
+                cams.append((eye.astype(np.float32), target.astype(np.float32)))
+                break
+        else:
+            az = offset + 2 * math.pi * j / n_orbit
+            eye = center + orbit_r * np.array([math.sin(az), 0.0, math.cos(az)])
+            cams.append((eye.astype(np.float32), center.copy()))
+
+    # remaining cameras: random surface-targeted or free-space views
+    for _ in range(count - n_orbit):
+        for _attempt in range(40):
+            if rng.random() < 0.55:
+                target = pp[int(rng.integers(len(pp)))].copy()
+                d = rng.normal(size=3)
+                d /= max(float(np.linalg.norm(d)), 1e-8)
+                eye = target + d * (extent * rng.uniform(0.6, 1.5))
+            else:
+                eye = np.array([rng.uniform(mn[i], mx[i]) for i in range(3)])
+                target = pp[int(rng.integers(len(pp)))].copy()
+            v = eye - target
+            dist = float(np.linalg.norm(v))
+            if dist < min_dist and dist > 1e-6:
+                eye = target + v / dist * min_dist
+            if np.linalg.norm(eye - target) < 0.1 * extent:
+                continue
+            if kd.query(eye)[0] < 0.02 * extent:
+                continue
+            cams.append((eye.astype(np.float32), target.astype(np.float32)))
+            break
+        else:
+            az = 2 * math.pi * rng.random()
+            eye = center + orbit_r * np.array([math.sin(az), 0.0, math.cos(az)])
+            cams.append((eye.astype(np.float32), center.copy()))
+    return cams
+
+
+def _random_greedy_group(vis_list, group_size, rng):
+    """Randomized greedy group: pick among the top-gain cameras at each step."""
+    n = len(vis_list)
+    if n == 0:
+        return [], None
+    covered = torch.zeros_like(vis_list[0])
+    available = np.ones(n, bool)
+    chosen = []
+    for _ in range(group_size):
+        gains = np.array([int((v & ~covered).sum().item()) if available[i] else -1
+                          for i, v in enumerate(vis_list)])
+        top = np.argsort(gains)[-min(10, n):]
+        top = top[gains[top] > 0]
+        if len(top) == 0:
+            break
+        p = gains[top].astype(np.float64)
+        p /= p.sum()
+        i = int(rng.choice(top, p=p))
+        chosen.append(i)
+        covered |= vis_list[i]
+        available[i] = False
+    return chosen, covered
+
+
 def _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r, min_dist):
     cand = _orbit(center, orbit_r, 24, [-20, 0, 20, 40, 60, 80])
     if len(unc) == 0:
@@ -308,6 +385,13 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                                tooltip="Target fraction of potentially visible surface. If the candidate ceiling is lower, the planner covers the ceiling and reports it."),
                 IO.Int.Input("max_views", default=80, min=1, max=200, step=1,
                              tooltip="Maximum total views. If this is below the baseline count, the turntable is skipped and every view is chosen for coverage."),
+                IO.Combo.Input("camera_mode", options=["greedy", "smart"],
+                               default="greedy",
+                               tooltip="greedy: coverage-first next-best-view. smart: randomized camera groups weighted toward high-gain candidates; the best-coverage group wins."),
+                IO.Int.Input("smart_groups", default=10, min=1, max=50, step=1,
+                             tooltip="Smart mode: how many random camera groups to test. The best-coverage group is rendered."),
+                IO.Int.Input("seed", default=0, min=0, max=2147483647, step=1, advanced=True,
+                             tooltip="Random seed for smart mode."),
                 IO.Int.Input("initial_azimuths", default=5, min=0, max=16, step=1, advanced=True,
                              tooltip="Baseline turntable: azimuths per elevation ring. 0 = no static baseline; every camera is chosen for coverage."),
                 IO.Float.Input("min_camera_distance", default=0.70, min=0.0, max=2.0, step=0.05, advanced=True,
@@ -341,6 +425,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
 
     @classmethod
     def execute(cls, ply_path, width, height, target_coverage, max_views,
+                camera_mode, smart_groups, seed,
                 initial_azimuths, min_camera_distance, voxel_size, fov, min_opacity, audit_res,
                 background, transparent, render_min_opacity, splat_scale, sharpen) -> IO.NodeOutput:
         ply_path = (ply_path or "").strip().strip('"').strip("'")
@@ -386,55 +471,97 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
         center = ((pp.min(0) + pp.max(0)) / 2).astype(np.float32)
         kd = cKDTree(world)
         orbit_r = (0.5 * extent) / math.tan(math.radians(fov) / 2.0) * 1.15
-        initial = _orbit(center, orbit_r, int(initial_azimuths), [-10, 15, 40])
-        if len(initial) > max_views:
-            # no room for a turntable: let the coverage planner choose every view
-            initial = []
-        covered = torch.zeros(nv, dtype=torch.bool, device=dev)
         tol = max(0.004, pitch * 0.5)
-        for eye, target in initial:
-            vis = _visible(pp, eye, target, fov, audit_res, tol, dev)
-            covered |= vis
-        cov0 = float(covered.float().mean())
-        log.info("Splat coverage: %d points -> %d voxels, initial %.1f%%",
-                 len(world), nv, cov0 * 100)
-
-        unc = np.flatnonzero(~covered.cpu().numpy())
-        normals = _rep_normals(world, kd, pp)
-        cand = _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r,
-                           float(min_camera_distance) * extent)
-        vis_list = []
-        for eye, target in cand:
-            vis_list.append(_visible(pp, eye, target, fov, audit_res, tol, dev))
-        union = torch.zeros_like(covered)
-        for v in vis_list:
-            union |= v
-        union_frac = float(union.float().mean())
-        log.info("Splat coverage: %d candidates, union %.1f%%", len(cand), union_frac * 100)
-
+        rng = np.random.default_rng(int(seed))
+        initial = []
+        covered = torch.zeros(nv, dtype=torch.bool, device=dev)
         planned = []
-        max_new = max(0, int(max_views) - len(initial))
-        goal = min(float(target_coverage), union_frac)
-        for step in range(max_new):
-            gains = [int((v & ~covered).sum().item()) for v in vis_list]
-            best = int(np.argmax(gains)); gain = gains[best]
-            if gain < max(4, nv // 5000):
-                break
-            eye, target = cand[best]
-            covered |= vis_list[best]
-            reach = float(covered.float().mean()) / max(union_frac, 1e-9)
-            planned.append({"eye": eye.tolist(), "target": target.tolist(), "gain": gain,
-                            "coverage": float(covered.float().mean()),
-                            "reachable": reach})
-            if float(covered.float().mean()) >= goal:
-                break
-        final_cov = float(covered.float().mean())
-        reach_cov = final_cov / max(union_frac, 1e-9)
+        group_scores = []
+        cov0 = 0.0
+        union_frac = None
+        reach_cov = None
+        goal = float(target_coverage)
+
+        if camera_mode == "smart":
+            group_size = max(1, int(max_views))
+            unc = np.arange(nv)
+            normals = _rep_normals(world, kd, pp)
+            cand = _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r,
+                               float(min_camera_distance) * extent)
+            vis_list = [_visible(pp, e, t, fov, audit_res, tol, dev) for e, t in cand]
+            union = torch.zeros(nv, dtype=torch.bool, device=dev)
+            for v in vis_list:
+                union |= v
+            union_frac = float(union.float().mean())
+            best = None
+            for g in range(max(1, int(smart_groups))):
+                chosen, gcov = _random_greedy_group(vis_list, group_size, rng)
+                if not chosen:
+                    continue
+                cams = [cand[i] for i in chosen]
+                score = float(gcov.float().mean())
+                group_scores.append({"group": g, "coverage": score,
+                                     "cameras": len(cams)})
+                if best is None or score > best["score"]:
+                    best = dict(score=score, cams=cams, cov=gcov, group=g)
+            if best is None:
+                raise ValueError("Smart mode could not place any valid cameras.")
+            covered = best["cov"]
+            planned = [{"eye": e.tolist(), "target": t.tolist(),
+                        "group": best["group"]} for e, t in best["cams"]]
+            final_cov = best["score"]
+            reach_cov = final_cov / max(union_frac, 1e-9)
+            goal = min(float(target_coverage), union_frac)
+            log.info("Splat coverage (smart): %d groups of %d, best %.1f%%",
+                     len(group_scores), group_size, final_cov * 100)
+        else:
+            initial = _orbit(center, orbit_r, int(initial_azimuths), [-10, 15, 40])
+            if len(initial) > max_views:
+                # no room for a turntable: let the coverage planner choose every view
+                initial = []
+            for eye, target in initial:
+                covered |= _visible(pp, eye, target, fov, audit_res, tol, dev)
+            cov0 = float(covered.float().mean())
+            log.info("Splat coverage: %d points -> %d voxels, initial %.1f%%",
+                     len(world), nv, cov0 * 100)
+
+            unc = np.flatnonzero(~covered.cpu().numpy())
+            normals = _rep_normals(world, kd, pp)
+            cand = _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r,
+                               float(min_camera_distance) * extent)
+            vis_list = []
+            for eye, target in cand:
+                vis_list.append(_visible(pp, eye, target, fov, audit_res, tol, dev))
+            union = torch.zeros_like(covered)
+            for v in vis_list:
+                union |= v
+            union_frac = float(union.float().mean())
+            log.info("Splat coverage: %d candidates, union %.1f%%", len(cand), union_frac * 100)
+
+            max_new = max(0, int(max_views) - len(initial))
+            goal = min(float(target_coverage), union_frac)
+            for _step in range(max_new):
+                gains = [int((v & ~covered).sum().item()) for v in vis_list]
+                best_i = int(np.argmax(gains)); gain = gains[best_i]
+                if gain < max(4, nv // 5000):
+                    break
+                eye, target = cand[best_i]
+                covered |= vis_list[best_i]
+                reach = float(covered.float().mean()) / max(union_frac, 1e-9)
+                planned.append({"eye": eye.tolist(), "target": target.tolist(), "gain": gain,
+                                "coverage": float(covered.float().mean()),
+                                "reachable": reach})
+                if float(covered.float().mean()) >= goal:
+                    break
+            final_cov = float(covered.float().mean())
+            reach_cov = final_cov / max(union_frac, 1e-9)
+            log.info("Splat coverage: %d views, %.1f%% overall, %.1f%% reachable",
+                     len(initial) + len(planned), final_cov * 100, reach_cov * 100)
+
         missed = ~covered.cpu().numpy()
         missed_idx = np.flatnonzero(missed)
-        log.info("Splat coverage: %d views, %.1f%% overall, %.1f%% reachable, %d missed voxels",
-                 len(initial) + len(planned), final_cov * 100, reach_cov * 100,
-                 len(missed_idx))
+        log.info("Splat coverage: %d views, %.1f%% overall, %d missed voxels",
+                 len(initial) + len(planned), final_cov * 100, len(missed_idx))
 
         # red missed-surface splats, rendered as a second layer over a 10% ghost
         m_xyz = (pp[missed_idx] * np.array([1.0, -1.0, -1.0], np.float32)) if len(missed_idx) else np.zeros((0, 3), np.float32)
@@ -502,7 +629,10 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
             "candidate_union": union_frac,
             "reachable_coverage": reach_cov,
             "target_coverage": float(target_coverage),
-            "goal_coverage": min(float(target_coverage), union_frac),
+            "goal_coverage": (min(float(target_coverage), union_frac)
+                              if union_frac is not None else float(target_coverage)),
+            "mode": camera_mode,
+            "smart_group_scores": group_scores,
             "transparent": bool(transparent),
             "render_min_opacity": float(render_min_opacity),
             "missed_voxels": int(len(missed_idx)),

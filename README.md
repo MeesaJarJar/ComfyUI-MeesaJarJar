@@ -116,6 +116,10 @@ surface-targeted rings, and free-space interior cameras. There is no fixed camer
   candidate ceiling is lower, the planner covers the ceiling and reports it.
 - `max_views` — total views. If this is below the baseline count, the turntable is skipped and
   every view is chosen for coverage.
+- `camera_mode` — `greedy` (coverage-first next-best-view) or `smart` (randomized camera groups,
+  best group wins).
+- `smart_groups` — smart mode: number of randomized groups to test (default `10`).
+- `seed` — smart mode random seed.
 - `initial_azimuths` — baseline turntable density; `0` disables the turntable and lets the planner
   choose every camera from coverage alone.
 - `min_camera_distance` — minimum distance as a fraction of the bbox diagonal (default `0.70`).
@@ -161,6 +165,19 @@ straight into your multi-view generator.
 
 With `max_views = 6` and `initial_azimuths = 5`, the baseline is skipped and the six cameras are
 the six highest-coverage candidates — on the chest that reaches **96.4%** without a turntable.
+
+#### Smart mode
+
+`camera_mode = smart` generates `smart_groups` randomized groups of `max_views` cameras. Each group
+is built by randomized greedy selection from the arbitrary camera pool: at each step it randomly
+picks among the highest-gain cameras, so every group explores a different set while still being
+coverage-driven. Every group is scored by its union coverage; the best group is rendered.
+
+Chest test, `max_views=6`, `smart_groups=10`, `seed=0`:
+
+- group scores: 93.8%–95.5%
+- best group: **95.5%**
+- output: the six cameras from that group
 
 ## Rig
 
