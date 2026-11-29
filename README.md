@@ -160,11 +160,14 @@ straight into your multi-view generator.
 - Each candidate is rendered through a depth pass and scored by **new surface voxels covered**.
   A greedy set cover picks the highest-gain camera, adds it, and repeats until the target or
   `max_views`.
-- `min_camera_distance` pushes a candidate away from its target to keep it object-framed; `0`
-  permits close-up/interior views. FOV and roll are fixed; cameras always look at their target.
+- `min_camera_distance` is the minimum distance from a camera to its target, as a fraction of the
+  bbox diagonal; `0` permits interior cameras. Because planned views target surface points, it does
+  not guarantee whole-object framing — small values still allow close-ups. FOV and roll are fixed;
+  cameras always look at their target.
 
 With `max_views = 6` and `initial_azimuths = 5`, the baseline is skipped and the six cameras are
-the six highest-coverage candidates — on the chest that reaches **96.4%** without a turntable.
+the six highest-coverage candidates — on the chest that reaches **96.4%** without a turntable at
+the default `min_camera_distance = 0.7`, mostly as close-ups.
 
 #### Smart mode
 
@@ -173,11 +176,17 @@ is built by randomized greedy selection from the arbitrary camera pool: at each 
 picks among the highest-gain cameras, so every group explores a different set while still being
 coverage-driven. Every group is scored by its union coverage; the best group is rendered.
 
-Chest test, `max_views=6`, `smart_groups=10`, `seed=0`:
+Chest test, `max_views=6`, `smart_groups=10`, `seed=0`, `min_camera_distance=0.7`:
 
-- group scores: 93.8%–95.5%
+- group scores: 93.8%-95.5%
 - best group: **95.5%**
 - output: the six cameras from that group
+
+At `min_camera_distance=1.0` the same search scores 94.5%-96.5%, best **96.5%**, versus greedy
+**96.1%** — greedy already sits inside the smart distribution, so best-of-10 is a small refinement.
+With only six cameras the planner prefers close-ups; coverage falls as cameras are pushed back
+(96.4 / 96.1 / 83.7 / 71.9% at `min_camera_distance` 0.7 / 1.0 / 1.6 / 2.2). Raise the distance
+for whole-object framing, or use more views.
 
 ## Rig
 
