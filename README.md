@@ -119,9 +119,12 @@ surface-targeted rings, and free-space interior cameras. There is no fixed camer
   choose every camera from coverage alone.
 - `min_camera_distance` — minimum distance as a fraction of the bbox diagonal (default `0.70`).
   Keeps views object-framed; `0` allows inside/close-up cameras.
+- `transparent` — output RGBA with a transparent background. The node renders over black,
+  unpremultiplies by the splat coverage, and writes alpha. `Save Image` preserves it.
 - `voxel_size` — `0` = auto (bbox diagonal / 100).
-- Outputs: `images` (IMAGE batch, one per selected view), `coverage_json` (coverage, camera
-  `eye`/`target`, per-view gains), `view_count`, `final_coverage`.
+- Outputs: `images` (IMAGE batch, one per selected view; RGB, or RGBA when `transparent` is on),
+  `coverage_json` (coverage, camera `eye`/`target`, per-view gains), `view_count`,
+  `final_coverage`.
 - Every image is rendered with ComfyUI's anisotropic splat rasterizer (`Render Splat` core), not a
   point proxy.
 

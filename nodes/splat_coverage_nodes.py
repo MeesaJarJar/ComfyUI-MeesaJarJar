@@ -296,7 +296,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                 "Load a gaussian-splat PLY, audit surface visibility, then add cameras until "
                 "95% of the potentially visible surface is covered (or the candidate ceiling is "
                 "reached). Renders every selected view with ComfyUI's anisotropic gaussian "
-                "rasterizer. Outputs the IMAGE batch plus coverage/camera JSON."
+                "rasterizer. Outputs an RGB or RGBA IMAGE batch plus coverage/camera JSON."
             ),
             inputs=[
                 IO.String.Input("ply_path", default="", multiline=False,
@@ -317,6 +317,8 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                 IO.Float.Input("min_opacity", default=0.5, min=0.0, max=1.0, step=0.01, advanced=True),
                 IO.Int.Input("audit_res", default=256, min=128, max=768, step=32, advanced=True),
                 IO.Color.Input("background", default="#000000"),
+                IO.Boolean.Input("transparent", default=False,
+                                 tooltip="Render RGBA with a transparent background. Save Image preserves the alpha channel."),
                 IO.Float.Input("splat_scale", default=1.0, min=0.1, max=5.0, step=0.05, advanced=True),
                 IO.Float.Input("sharpen", default=2.0, min=1.0, max=8.0, step=0.5, advanced=True),
             ],
@@ -331,7 +333,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
     @classmethod
     def execute(cls, ply_path, width, height, target_coverage, max_views,
                 initial_azimuths, min_camera_distance, voxel_size, fov, min_opacity, audit_res,
-                background, splat_scale, sharpen) -> IO.NodeOutput:
+                background, transparent, splat_scale, sharpen) -> IO.NodeOutput:
         ply_path = (ply_path or "").strip().strip('"').strip("'")
         if not ply_path:
             raise ValueError("JarJarSplatCoverageViews needs a ply_path.")
@@ -422,7 +424,8 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                  len(initial) + len(planned), final_cov * 100, reach_cov * 100)
 
         # render every selected view with the core anisotropic splat rasterizer
-        bg = tuple(int(background.lstrip("#")[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+        bg = (0.0, 0.0, 0.0) if transparent else tuple(
+            int(background.lstrip("#")[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
         rgb = np.clip(0.5 + _C0 * r_sh[:, 0, :], 0, 1).astype(np.float32)
         xyz_t = torch.from_numpy(np.ascontiguousarray(r_xyz)).float().to(dev)
         rgb_t = torch.from_numpy(np.ascontiguousarray(rgb)).float().to(dev)
@@ -434,9 +437,13 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
         pbar = comfy.utils.ProgressBar(len(cams))
         for eye, target in cams:
             cam = _lookat_camera_info(eye, target, fov, dev)
-            img, _ = _render_gaussian(
+            img, mask = _render_gaussian(
                 xyz_t, rgb_t, op_t, sc_t, rot_t, int(width), int(height),
                 float(splat_scale), bg, cam, sharpen=float(sharpen))
+            if transparent:
+                a = mask.clamp(0, 1)[..., None]
+                rgb_out = img / a.clamp_min(1e-4)  # unpremultiply the black-background render
+                img = torch.cat([rgb_out.clamp(0, 1), a], dim=-1)
             images.append(img)
             meta.append({"eye": [float(x) for x in eye],
                          "target": [float(x) for x in target],
@@ -460,6 +467,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
             "reachable_coverage": reach_cov,
             "target_coverage": float(target_coverage),
             "goal_coverage": min(float(target_coverage), union_frac),
+            "transparent": bool(transparent),
             "camera_info": meta,
         }
         return IO.NodeOutput(imgs, json.dumps(report, indent=2),
