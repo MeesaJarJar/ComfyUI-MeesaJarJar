@@ -115,6 +115,10 @@ surface-targeted rings, and free-space interior cameras. There is no fixed camer
 - `target_coverage` — target fraction of **potentially visible** surface, default `0.95`. If the
   candidate ceiling is lower, the planner covers the ceiling and reports it.
 - `max_views` — total views including the 15-view baseline.
+- `initial_azimuths` — baseline turntable density; `0` disables the turntable and lets the planner
+  choose every camera from coverage alone.
+- `min_camera_distance` — minimum distance as a fraction of the bbox diagonal (default `0.70`).
+  Keeps views object-framed; `0` allows inside/close-up cameras.
 - `voxel_size` — `0` = auto (bbox diagonal / 100).
 - Outputs: `images` (IMAGE batch, one per selected view), `coverage_json` (coverage, camera
   `eye`/`target`, per-view gains), `view_count`, `final_coverage`.

@@ -205,7 +205,7 @@ def _rep_normals(world, kd, pp, k=16):
     return evec[:, :, 0].astype(np.float32)
 
 
-def _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r):
+def _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r, min_dist):
     cand = _orbit(center, orbit_r, 24, [-20, 0, 20, 40, 60, 80])
     if len(unc) == 0:
         return _dedup(cand)
@@ -266,6 +266,18 @@ def _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r):
             cand.append((eye.astype(np.float32), pp[unc[j]].astype(np.float32)))
 
     cand = _dedup(cand)
+    # keep object-framed views: push cameras back to the minimum distance
+    if min_dist > 0:
+        pushed = []
+        for eye, target in cand:
+            v = eye - target
+            d = np.linalg.norm(v)
+            if d < min_dist and d > 1e-6:
+                eye = target + v / d * min_dist
+            if kd.query(eye)[0] < 0.01 * extent:
+                continue
+            pushed.append((eye.astype(np.float32), target.astype(np.float32)))
+        cand = _dedup(pushed)
     if len(cand) > 900:
         idx = rng.choice(len(cand), 900, replace=False)
         cand = [cand[i] for i in idx]
@@ -295,8 +307,10 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
                                tooltip="Target fraction of potentially visible surface. If the candidate ceiling is lower, the planner covers the ceiling and reports it."),
                 IO.Int.Input("max_views", default=80, min=1, max=200, step=1,
                              tooltip="Maximum total views, including the 15-view baseline."),
-                IO.Int.Input("initial_azimuths", default=5, min=3, max=16, step=1, advanced=True,
-                             tooltip="Baseline turntable: azimuths per elevation ring."),
+                IO.Int.Input("initial_azimuths", default=5, min=0, max=16, step=1, advanced=True,
+                             tooltip="Baseline turntable: azimuths per elevation ring. 0 = no static baseline; every camera is chosen for coverage."),
+                IO.Float.Input("min_camera_distance", default=0.70, min=0.0, max=2.0, step=0.05, advanced=True,
+                               tooltip="Minimum camera distance as a fraction of the bbox diagonal. Keeps views object-framed; 0 allows close-up/interior cameras."),
                 IO.Float.Input("voxel_size", default=0.0, min=0.0, max=10.0, step=0.001, advanced=True,
                                tooltip="0 = automatic (bbox diagonal / 100)."),
                 IO.Float.Input("fov", default=45.0, min=10.0, max=100.0, step=1.0),
@@ -316,7 +330,7 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
 
     @classmethod
     def execute(cls, ply_path, width, height, target_coverage, max_views,
-                initial_azimuths, voxel_size, fov, min_opacity, audit_res,
+                initial_azimuths, min_camera_distance, voxel_size, fov, min_opacity, audit_res,
                 background, splat_scale, sharpen) -> IO.NodeOutput:
         ply_path = (ply_path or "").strip().strip('"').strip("'")
         if not ply_path:
@@ -373,7 +387,8 @@ class JarJarSplatCoverageViews(IO.ComfyNode):
 
         unc = np.flatnonzero(~covered.cpu().numpy())
         normals = _rep_normals(world, kd, pp)
-        cand = _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r)
+        cand = _candidates(pp, unc, normals, center, extent, pitch, kd, rng, orbit_r,
+                           float(min_camera_distance) * extent)
         vis_list = []
         for eye, target in cand:
             vis_list.append(_visible(pp, eye, target, fov, audit_res, tol, dev))
