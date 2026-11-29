@@ -93,6 +93,7 @@ Unified pack merging all JarJar node sets. Base path: `ComfyUI/custom_nodes/Comf
 | --- | --- | --- | --- |
 | JarJarLoadSplatPly | JarJar: Load Splat PLY as Mesh | `nodes/splat_ply_nodes.py` | Load gaussian-splat PLY as textured TRIMESH. |
 | JarJarPreviewSplatPly | JarJar: Preview Splat PLY | `nodes/splat_ply_preview_nodes.py` | Preview splat PLY in 3D viewport. |
+| JarJarSplatCoverageViews | JarJar: Splat Coverage Views | `nodes/splat_coverage_nodes.py` | Plan cameras to 95% reachable surface coverage and render every view. |
 | JarJarSplatAnchorTexture | JarJar: Splat Anchor Texture (front) | `nodes/splat_retexture_nodes.py` | Retexture splats from one front image. |
 | JarJarSplatMultiviewTexture | JarJar: Splat Multiview Texture (orbit) | `nodes/splat_retexture_nodes.py` | Retexture splats from orbit views. |
 | JarJarSplatBakeVertexTexture | JarJar: Splat Bake Mesh Texture | `nodes/splat_retexture_nodes.py` | Copy mesh vertex colors onto splats. |
@@ -103,6 +104,26 @@ Unified pack merging all JarJar node sets. Base path: `ComfyUI/custom_nodes/Comf
 | JarJarDownsampleSplatsVoxel | JarJar: Downsample Splats (Voxel Merge) | `nodes/splat_upscale_nodes.py` | Merge splats per voxel. |
 | JarJarSplatReconstructScore | JarJar: Splat Reconstruction Score | `nodes/splat_upscale_nodes.py` | Score splat render quality. |
 | JarJarSplatEnhance | JarJar: Splat Enhance | `nodes/splat_upscale_nodes.py` | Enhance splat sharpness/detail. |
+
+### JarJarSplatCoverageViews
+
+Plan and render a multi-view set directly from a gaussian-splat PLY. Planned cameras are
+**coverage-driven and arbitrary** — exterior orbit, surface-normal views of uncovered patches,
+surface-targeted rings, and free-space interior cameras. There is no fixed camera path.
+
+- `ply_path` — splat PLY, absolute or relative to the output folder.
+- `target_coverage` — target fraction of **potentially visible** surface, default `0.95`. If the
+  candidate ceiling is lower, the planner covers the ceiling and reports it.
+- `max_views` — total views including the 15-view baseline.
+- `voxel_size` — `0` = auto (bbox diagonal / 100).
+- Outputs: `images` (IMAGE batch, one per selected view), `coverage_json` (coverage, camera
+  `eye`/`target`, per-view gains), `view_count`, `final_coverage`.
+- Every image is rendered with ComfyUI's anisotropic splat rasterizer (`Render Splat` core), not a
+  point proxy.
+
+Chest test: 17 views, **97.2% overall** and **100% of potentially visible voxels**; 8.1% earlier
+"unreachable" was a candidate-set limit, not a physical one. Connect `images` to `Save Image` or
+straight into your multi-view generator.
 
 ## Rig
 
