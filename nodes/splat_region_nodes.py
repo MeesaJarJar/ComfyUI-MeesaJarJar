@@ -1,6 +1,6 @@
-"""P0 splat region editing nodes: Select View, Select Region, Cut Region.
+"""Splat region editing nodes (P0, P1 and P2).
 
-All three nodes live under ``JarJar/3D`` and never touch core ComfyUI. They
+All nodes live under ``JarJar/3D`` and never touch core ComfyUI. They
 consume/produce the standard ``SPLAT`` type (B=1 only) and keep every SH band
 through subset/merge.
 
@@ -10,6 +10,8 @@ Workflow (stock ComfyUI):
     MaskEditor on image -> mask
     Select Region (same camera, W, H, mask) -> region/remainder/overlay/info
     Cut Region -> remainder/collar/info
+    Hole Backfill (optional generated plate) -> splat/info
+    Fit Part (Cut info + camera + mask) -> merged splat/part/info
 """
 
 import json
@@ -19,6 +21,7 @@ import time
 
 import numpy as np
 import torch
+from scipy import ndimage
 from scipy.spatial import cKDTree
 
 import comfy.model_management
@@ -29,6 +32,7 @@ try:  # imported as a module: nodes/ is on sys.path (smoke test, ad-hoc scripts)
     from splat_region_core import (
         bake_view_colors,
         bbox_of,
+        bilinear_sample,
         camera_basis,
         centre_buffers,
         contact_sheet,
@@ -38,16 +42,25 @@ try:  # imported as a module: nodes/ is on sys.path (smoke test, ad-hoc scripts)
         grow_region,
         hex_to_rgb,
         hole_mask,
+        hole_rim_offset,
+        hole_surface_frame,
+        horizontal_valid_sample,
+        hull_signed_distance,
+        inpaint_plate,
         knn_pca_normals,
         make_splat,
         mask_to_seed_ids,
+        mat_to_quat,
         max_projected_radius,
         merge_splats,
         overlay_composite,
         parse_cameras_json,
         pca_frame,
+        plane_basis,
         preserve_luminance,
+        project_points,
         psnr_from_sums,
+        quat_to_mat,
         region_cameras,
         rgb_to_sh_dc,
         sh_to_rgb,
@@ -55,11 +68,13 @@ try:  # imported as a module: nodes/ is on sys.path (smoke test, ad-hoc scripts)
         subset_splat,
         complement_splat,
         splat_arrays,
+        uv_convex_grid,
     )
 except ImportError:  # imported as part of the pack (`nodes.splat_region_nodes`)
     from .splat_region_core import (
         bake_view_colors,
         bbox_of,
+        bilinear_sample,
         camera_basis,
         centre_buffers,
         contact_sheet,
@@ -69,16 +84,25 @@ except ImportError:  # imported as part of the pack (`nodes.splat_region_nodes`)
         grow_region,
         hex_to_rgb,
         hole_mask,
+        hole_rim_offset,
+        hole_surface_frame,
+        horizontal_valid_sample,
+        hull_signed_distance,
+        inpaint_plate,
         knn_pca_normals,
         make_splat,
         mask_to_seed_ids,
+        mat_to_quat,
         max_projected_radius,
         merge_splats,
         overlay_composite,
         parse_cameras_json,
         pca_frame,
+        plane_basis,
         preserve_luminance,
+        project_points,
         psnr_from_sums,
+        quat_to_mat,
         region_cameras,
         rgb_to_sh_dc,
         sh_to_rgb,
@@ -86,6 +110,7 @@ except ImportError:  # imported as part of the pack (`nodes.splat_region_nodes`)
         subset_splat,
         complement_splat,
         splat_arrays,
+        uv_convex_grid,
     )
 
 log = logging.getLogger("jarjar")
@@ -246,6 +271,743 @@ def _finite(value, default=None):
     except (TypeError, ValueError):
         return default
     return v if math.isfinite(v) else default
+
+
+# --------------------------------------------------------------------------- P2 helpers
+def _smoothstep(x):
+    t = np.clip(np.asarray(x, np.float64), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _camera_up_hint(camera_info):
+    """Geometric screen-up direction in the splat frame (default world up)."""
+    if camera_info is None:
+        return np.array([0.0, -1.0, 0.0], np.float64)
+    basis = camera_basis(camera_info, torch.device("cpu"))
+    return (-basis["up"]).detach().cpu().numpy().astype(np.float64)
+
+
+def _image_plate(images, width, height):
+    """Optional single IMAGE plate -> (rgb (H,W,3), alpha (H,W,1) or None)."""
+    img = images if torch.is_tensor(images) else torch.as_tensor(
+        images, dtype=torch.float32)
+    img = img.float()
+    if img.ndim == 3:
+        img = img[None]
+    if img.ndim != 4 or img.shape[-1] < 3:
+        raise ValueError(f"image must be (1,H,W,3), got {tuple(img.shape)}")
+    if int(img.shape[0]) != 1:
+        raise ValueError(
+            f"Hole Backfill takes one image, got a batch of {int(img.shape[0])}. "
+            "Wire a single plate (e.g. the inpainted view).")
+    h, w = int(img.shape[1]), int(img.shape[2])
+    if (w, h) != (int(width), int(height)):
+        raise ValueError(
+            f"image is {w}x{h} but width/height are {int(width)}x{int(height)}; "
+            "the plate must match the selection render.")
+    rgb = img[0, ..., :3].contiguous()
+    alpha = img[0, ..., 3:4].contiguous() if img.shape[-1] >= 4 else None
+    return rgb, alpha
+
+
+def _parse_hole_info(info):
+    """Cut/Select info STRING -> (hole center, normal, parsed dict).
+
+    Only the splat-frame pair is used: ``hole.center``/``hole.normal`` (Cut)
+    or the top-level pair (Select Region). The ``*_world`` copies are ignored.
+    """
+    data = info
+    if isinstance(info, str):
+        text = info.strip()
+        if not text:
+            raise ValueError("info is empty; wire the Cut Region info output.")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"info is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("info must be a JSON object (Cut Region info).")
+    src = data.get("hole") if isinstance(data.get("hole"), dict) else data
+    center = src.get("center", data.get("center"))
+    normal = src.get("normal", data.get("normal"))
+    if center is None or normal is None:
+        raise ValueError(
+            "Fit Part info must carry the hole center/normal in the splat frame "
+            "(Cut Region -> hole.center/hole.normal).")
+    c = np.asarray(center, np.float64).reshape(3)
+    n = np.asarray(normal, np.float64).reshape(3)
+    if not np.all(np.isfinite(c)) or not np.all(np.isfinite(n)):
+        raise ValueError("Fit Part info center/normal are not finite.")
+    ln = float(np.linalg.norm(n))
+    if ln < 1e-8:
+        raise ValueError("Fit Part info normal is degenerate.")
+    return c, n / ln, data, src
+
+
+def _euler_matrix(rx, ry, rz):
+    """Hole-frame Euler rotation (x=normal, y=up, z=tangent), Rz @ Ry @ Rx."""
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]], np.float64)
+    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], np.float64)
+    Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]], np.float64)
+    return Rz @ Ry @ Rx
+
+
+def _render_alpha(pos, opacities, scales, rotations, camera_info, width, height):
+    """Coverage alpha of a gaussian set at the selection camera (numpy HxW)."""
+    _img, cov = _render_gaussian(
+        pos, torch.ones((pos.shape[0], 3), device=pos.device, dtype=torch.float32),
+        opacities.reshape(-1), scales, rotations, int(width), int(height), 1.0,
+        (0.0, 0.0, 0.0), camera_info, sharpen=2.0)
+    return cov.detach().float().cpu().numpy()
+
+
+def _mask_world_extents(mask, camera_info, anchor, normal, tangent, up,
+                        width, height):
+    """Unproject the painted hole mask onto the surface plane -> (w, h, stats).
+
+    Every mask pixel is a ray from the camera; intersecting it with the plane
+    through ``anchor`` (the surface point under the hole centre) removes the
+    perspective/curvature bias of a plain pixel-extent conversion.
+    """
+    ys, xs = np.nonzero(np.asarray(mask) > 0.5)
+    if xs.size == 0:
+        return None
+    if xs.size > 40000:
+        take = np.linspace(0, xs.size - 1, 40000).astype(np.int64)
+        xs, ys = xs[take], ys[take]
+    basis = camera_basis(camera_info, torch.device("cpu"))
+    eye = basis["eye"].cpu().numpy().astype(np.float64)
+    right = basis["right"].cpu().numpy().astype(np.float64)
+    up_img = basis["up"].cpu().numpy().astype(np.float64)
+    fwd = basis["fwd"].cpu().numpy().astype(np.float64)
+    f = (min(int(width), int(height)) / 2.0) / math.tan(
+        math.radians(basis["fov"]) / 2.0) * basis["zoom"]
+    cx, cy = int(width) / 2.0, int(height) / 2.0
+    if basis["is_ortho"]:
+        s = f / max(float(np.linalg.norm(basis["target"] - basis["eye"])), 1e-6)
+        rays = np.broadcast_to(fwd, (xs.size, 3))
+        origins = (eye[None] + right[None] * ((xs - cx) / s)[:, None]
+                   + up_img[None] * ((ys - cy) / s)[:, None])
+    else:
+        rays = (right[None] * ((xs - cx) / f)[:, None]
+                + up_img[None] * ((ys - cy) / f)[:, None] + fwd[None])
+        origins = np.broadcast_to(eye, (xs.size, 3))
+    n = np.asarray(normal, np.float64)
+    denom = rays @ n
+    keep = np.abs(denom) > 1e-8
+    t = ((np.asarray(anchor, np.float64) - origins[keep][:, :3]) @ n) / denom[keep]
+    p3 = origins[keep] + rays[keep] * t[:, None]
+    du = (p3 - np.asarray(anchor, np.float64)) @ np.asarray(tangent, np.float64)
+    dv = (p3 - np.asarray(anchor, np.float64)) @ np.asarray(up, np.float64)
+    return {"width": float(du.max() - du.min()), "height": float(dv.max() - dv.min()),
+            "pixels": int(xs.size), "plane": "surface"}
+
+
+def _uv_jacobian(camera_info, anchor, tangent, up, width, height, diagonal):
+    """(du,dv)/d(tangent,up) at the hole anchor, for pixel -> world shifts."""
+    eps = max(float(diagonal) * 1e-4, 1e-6)
+    p0 = project_points(np.asarray(anchor, np.float64)[None], camera_info,
+                        width, height, torch.device("cpu"))
+    pt = project_points((np.asarray(anchor, np.float64)
+                         + np.asarray(tangent, np.float64) * eps)[None],
+                        camera_info, width, height, torch.device("cpu"))
+    pu = project_points((np.asarray(anchor, np.float64)
+                         + np.asarray(up, np.float64) * eps)[None],
+                        camera_info, width, height, torch.device("cpu"))
+    j = np.array([
+        [(float(pt["u"][0]) - float(p0["u"][0])) / eps,
+         (float(pu["u"][0]) - float(p0["u"][0])) / eps],
+        [(float(pt["v"][0]) - float(p0["v"][0])) / eps,
+         (float(pu["v"][0]) - float(p0["v"][0])) / eps],
+    ], np.float64)
+    return j, float(p0["z"][0])
+
+
+# --------------------------------------------------------------------------- Hole Backfill
+class JarJarSplatHoleBackfill(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="JarJarSplatHoleBackfill",
+            display_name="JarJar: Splat Hole Backfill",
+            category=_CAT,
+            description=(
+                "Close the hole behind a replacement part with a Gaussian skin graft. Finds the "
+                "collar ring in the remainder (KD-tree around the cut region), fits the local "
+                "surface plane (PCA normal, camera-up tangent), builds a grid over the region's "
+                "uv convex hull at the collar spacing, places 1-4 feathered layers just behind "
+                "the rim, and copies collar scale/rotation/SH bands. Colours each graft point "
+                "from the optional IMAGE plate (generative or cv2-inpainted); without an image "
+                "it falls back to a screen-space inpaint of the pre-cut full splat and reports "
+                "the mode. Merge = remainder first, then graft."),
+            inputs=[
+                IO.Splat.Input("remainder", tooltip="Cut remainder (the hole is already removed)."),
+                IO.Splat.Input("region", tooltip="Removed region, used for the hull and the fallback mask."),
+                IO.Load3DCamera.Input("camera_info", tooltip="The selection camera (same W x H)."),
+                IO.Int.Input("width", default=1024, min=256, max=2048, step=8),
+                IO.Int.Input("height", default=1024, min=256, max=2048, step=8),
+                IO.Image.Input("image", optional=True,
+                               tooltip="Colour plate for the graft. Use a generative inpaint of the "
+                                       "hole, or any image covering it. Empty = screen-space fallback."),
+                IO.Mask.Input("mask", optional=True,
+                              tooltip="Full-assembly mask (defaults to the region alpha)."),
+                IO.Float.Input("density", default=1.0, min=0.5, max=3.0, step=0.05,
+                               tooltip="Grid spacing relative to the median collar radius "
+                                       "(higher = denser graft)."),
+                IO.Int.Input("layers", default=2, min=1, max=4, step=1,
+                             tooltip="Offset copies behind the surface (0.002..0.01 x bbox diagonal)."),
+                IO.Float.Input("feather", default=0.01, min=0.0, max=0.1, step=0.001,
+                               tooltip="Opacity ramp at the hull rim, as a fraction of the asset "
+                                       "bbox diagonal."),
+            ],
+            outputs=[
+                IO.Splat.Output(display_name="splat"),
+                IO.String.Output(display_name="info"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, remainder, region, camera_info, width=1024, height=1024,
+                image=None, mask=None, density=1.0, layers=2,
+                feather=0.01) -> IO.NodeOutput:
+        t_all = time.perf_counter()
+        _require_b1(remainder, "JarJarSplatHoleBackfill remainder")
+        _require_b1(region, "JarJarSplatHoleBackfill region")
+        width, height = int(width), int(height)
+        layers = max(1, min(4, int(layers)))
+        dev = comfy.model_management.get_torch_device()
+        rpos, rscl, rrot, rop, rsh, _rc, rn = splat_arrays(region)
+        mpos, mscl, mrot, mop, msh, _mc, mn = splat_arrays(remainder)
+        if rn == 0:
+            raise ValueError("JarJarSplatHoleBackfill got an empty region; select a region first.")
+        if mn == 0:
+            raise ValueError("JarJarSplatHoleBackfill got an empty remainder.")
+        mask_np = _mask_2d(mask, width, height) if mask is not None else None
+
+        # 1. collar ring + local surface plane (shared with Fit Part)
+        t0 = time.perf_counter()
+        r_np = rpos.detach().cpu().numpy().astype(np.float32)
+        m_np = mpos.detach().cpu().numpy().astype(np.float32)
+        rscl_np = rscl.detach().cpu().numpy().astype(np.float32)
+        up_hint = _camera_up_hint(camera_info)
+        FR = hole_surface_frame(r_np, m_np, rscl_np, up_hint,
+                                camera_info=camera_info, width=width, height=height)
+        center = FR["center"].astype(np.float64)
+        normal = FR["normal"].astype(np.float64)
+        tangent = FR["tangent"].astype(np.float64)
+        up = FR["up"].astype(np.float64)
+        diagonal = float(FR["bbox_diag"])
+        t_frame = time.perf_counter() - t0
+
+        # 2. grid over the region's uv hull, expanded to overlap the cut margin
+        t0 = time.perf_counter()
+        ru = (r_np.astype(np.float64) - center) @ tangent
+        rv = (r_np.astype(np.float64) - center) @ up
+        collar_sigma = float(np.median(np.linalg.norm(
+            mscl.detach().cpu().numpy()[FR["collar_index"]], axis=1))) \
+            if FR["collar_index"].size else float(FR["med_sigma"])
+        collar_sigma = max(collar_sigma, 1e-6)
+        spacing_in = max(float(density), 0.01) * collar_sigma
+        grow = max(float(FR["gap"]), 0.0) + 0.5 * collar_sigma
+        grid = uv_convex_grid(np.stack([ru, rv], 1), spacing_in, grow=grow,
+                              max_points=max(2, 200000 // layers))
+        if grid["uv"].shape[0] < 2:
+            raise ValueError(
+                "Hole Backfill grid is empty; the region uv hull is degenerate.")
+        gu = grid["uv"][:, 0].astype(np.float64)
+        gv = grid["uv"][:, 1].astype(np.float64)
+        collar_uv = np.stack([
+            (FR["collar"].astype(np.float64) - center) @ tangent,
+            (FR["collar"].astype(np.float64) - center) @ up], 1)
+        if collar_uv.shape[0] == 0:
+            raise ValueError("Hole Backfill found no collar points in the remainder.")
+        _cdist, clocal = cKDTree(collar_uv).query(np.stack([gu, gv], 1), k=1, workers=-1)
+        cidx = torch.as_tensor(FR["collar_index"][clocal], dtype=torch.long, device=dev)
+        t_grid = time.perf_counter() - t0
+
+        # 3. feathered layers behind the rim, collar scale/rotation/SH copied
+        t0 = time.perf_counter()
+        feather_w = float(feather) * diagonal
+        # Opacity is 1 over the hole (the region uv hull) and fades only in the
+        # overlap band outside it, so the graft never leaves the rim see-through.
+        signed = hull_signed_distance(np.stack([gu, gv], 1), np.stack([ru, rv], 1))
+        if feather_w > 1e-9:
+            alpha_rim = 1.0 - _smoothstep(np.clip(signed, 0.0, None) / feather_w)
+        else:
+            alpha_rim = np.ones_like(signed, dtype=np.float64)
+        depths = np.linspace(0.002, 0.01, layers) * diagonal
+        layer_weight = np.array([1.0] + [0.65] * (layers - 1), np.float64)
+        base = center[None] + gu[:, None] * tangent[None] + gv[:, None] * up[None]
+        g_scale = mscl.to(dev)[cidx]
+        g_rot = mrot.to(dev)[cidx]
+        g_sh_base = msh.to(dev)[cidx]
+        pos_parts, op_parts = [], []
+        for li, depth in enumerate(depths):
+            pts = base + (float(FR["rim_d"]) - float(depth)) * normal[None]
+            pos_parts.append(torch.as_tensor(pts, dtype=torch.float32, device=dev))
+            w = alpha_rim * layer_weight[li]
+            op_parts.append(torch.as_tensor(w, dtype=torch.float32,
+                                           device=dev)[:, None])
+        gpos = torch.cat(pos_parts, 0)
+        gop = torch.cat(op_parts, 0)
+        gscl = g_scale.repeat(layers, 1)
+        grot = g_rot.repeat(layers, 1)
+        t_geom = time.perf_counter() - t0
+
+        # 4. colour: image plate (production) or screen-space fallback
+        t0 = time.perf_counter()
+        proj = project_points(gpos, camera_info, width, height, dev)
+        colour = {"mode": "none", "alpha_present": False}
+        if image is not None:
+            rgb_img, alpha_img = _image_plate(image, width, height)
+            rgb_t = bilinear_sample(rgb_img, proj["u"], proj["v"])
+            alpha_present = alpha_img is not None
+            if alpha_present:
+                a = bilinear_sample(alpha_img, proj["u"], proj["v"])
+                med = rgb_img.reshape(-1, 3).median(0).values.to(rgb_t.device)
+                rgb_t = rgb_t * a + med[None] * (1.0 - a)
+            rgb = rgb_t.clamp(0.0, 1.0)
+            colour = {"mode": "image_bilinear", "alpha_present": bool(alpha_present),
+                      "image_resolution": [int(rgb_img.shape[1]), int(rgb_img.shape[0])],
+                      "sampled": int(gpos.shape[0])}
+        else:
+            rpos_d = rpos.to(dev)
+            _reg_img, reg_cov = _render_gaussian(
+                rpos_d, torch.ones((rn, 3), device=dev, dtype=torch.float32),
+                rop.to(dev).reshape(-1), rscl.to(dev), rrot.to(dev), width, height,
+                1.0, (0.0, 0.0, 0.0), camera_info, sharpen=2.0)
+            hole = reg_cov.detach().float().cpu().numpy() > 0.05
+            if mask_np is not None:
+                hole = hole | (mask_np > 0.5)
+            if hole.any():
+                hole = ndimage.binary_dilation(hole, iterations=2)
+            full = merge_splats(region, remainder)
+            fpos, _fs, _fr, fop, fsh, _fc, fn = splat_arrays(full)
+            full_img, _full_cov = _render_gaussian(
+                fpos.to(dev), sh_to_rgb(fsh).to(dev), fop.to(dev).reshape(-1),
+                _fs.to(dev), _fr.to(dev), width, height, 1.0, (0.0, 0.0, 0.0),
+                camera_info, sharpen=2.0)
+            plate = inpaint_plate(full_img.detach().float().cpu().numpy(), hole,
+                                  radius=5)
+            rgb = bilinear_sample(plate["image"], proj["u"], proj["v"]).clamp(0.0, 1.0)
+            colour = {"mode": plate["mode"] + "_bilinear",
+                      "hole_px": int(plate.get("hole_px", 0)),
+                      "moved_fraction": float(plate.get("moved_fraction", 0.0)),
+                      "sampled": int(gpos.shape[0])}
+        gsh = g_sh_base.repeat(layers, 1, 1).clone()
+        gsh[:, 0, :] = rgb_to_sh_dc(rgb.clamp(0.0, 1.0)).to(dev)
+        t_colour = time.perf_counter() - t0
+
+        # 5. merge
+        t0 = time.perf_counter()
+        graft = make_splat(gpos, gscl, grot, gop, gsh, remainder)
+        merged = merge_splats(remainder, graft)
+        t_merge = time.perf_counter() - t0
+
+        total = time.perf_counter() - t_all
+        rgb_mean = rgb.mean(0).detach().cpu().tolist()
+        info = {
+            "node": "JarJarSplatHoleBackfill",
+            "counts": {
+                "remainder": mn, "region": rn, "collar": int(FR["collar_index"].size),
+                "grid_uv": int(grid["uv"].shape[0]), "layers": layers,
+                "graft": int(gpos.shape[0]), "merged": derived_counts(merged)[0],
+                "sh_bands": int(gsh.shape[1]),
+                "layout": "remainder rows first, then graft (layer by layer)",
+            },
+            "plane": {
+                "center": _vec(center), "normal": _vec(normal),
+                "tangent": _vec(tangent), "up": _vec(up),
+                "rim_offset": float(FR["rim_d"]),
+                "rim_plane_point": _vec(center + normal * float(FR["rim_d"])),
+                "surface_mode": FR["surface_mode"],
+                "ring_points": int(FR["ring_points"]),
+                "hole_radius": float(FR["r_hole"]),
+                "det": float(FR["det"]), "up_hint_from_camera": bool(camera_info is not None),
+            },
+            "collar": {
+                "gap": float(FR["gap"]), "radius": float(FR["r_collar"]),
+                "median_radius": collar_sigma,
+                "region_median_radius": float(FR["med_sigma"]),
+                "bbox_diagonal": diagonal,
+            },
+            "grid": {
+                "spacing_requested": float(spacing_in),
+                "spacing_used": float(grid["spacing"]),
+                "density": float(density),
+                "grow": float(grid["grow"]),
+                "hull_area": float(grid["hull_area"]),
+                "used_convex_hull": bool(grid["used_hull"]),
+                "feather_world": float(feather_w),
+                "layer_depths": [float(d) for d in depths],
+            },
+            "colour": {**colour, "mean_rgb": [float(v) for v in rgb_mean]},
+            "opacity": {
+                "alpha_mean": float(alpha_rim.mean()),
+                "alpha_one_fraction": float((alpha_rim >= 0.999).mean()),
+                "alpha_zero_fraction": float((alpha_rim <= 1e-4).mean()),
+                "outside_hull_fraction": float((signed > 0).mean()),
+            },
+            "runtime_s": {
+                "frame": round(t_frame, 4), "grid": round(t_grid, 4),
+                "geometry": round(t_geom, 4), "colour": round(t_colour, 4),
+                "merge": round(t_merge, 4), "total": round(total, 4),
+            },
+        }
+        log.info("Splat Hole Backfill: %d graft (%d x %d), colour=%s, %.2f s",
+                 int(gpos.shape[0]), int(grid["uv"].shape[0]), layers,
+                 colour["mode"], total)
+        return IO.NodeOutput(merged, json.dumps(info, indent=2))
+
+
+# --------------------------------------------------------------------------- Fit Part
+class JarJarSplatFitPart(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="JarJarSplatFitPart",
+            display_name="JarJar: Splat Fit Part",
+            category=_CAT,
+            description=(
+                "Attach a generated part into a cut hole. Reads the splat-frame hole "
+                "center/normal from Cut Region info, maps the TripoSplat part frame "
+                "(+x front -> normal, +y -> surface up, +z -> tangent), rotates the part's "
+                "gaussian rotations with the same matrix, anchors the scale on the hole "
+                "extents (s0 = min(hole_w/part_w, hole_h/part_h)), and optionally searches "
+                "0.75..max_search x s0 plus a 0.25x-hole translation for the best silhouette "
+                "IoU - 0.35*|area_ratio-1|. The rear of the part is seated on the local rim "
+                "surface (never offset along its length axis), user scale/rot/offset apply on "
+                "top, and match_stats rescales gaussian scales/opacities to the local "
+                "remainder. Outputs the merged splat and the transformed part."),
+            inputs=[
+                IO.Splat.Input("remainder"),
+                IO.Splat.Input("part", tooltip="Generated part splat (TripoSplat frame)."),
+                IO.String.Input("info", tooltip="Cut Region info (uses hole.center/hole.normal, splat frame)."),
+                IO.Int.Input("width", default=768, min=256, max=2048, step=8,
+                             tooltip="Selection render width (silhouette fit)."),
+                IO.Int.Input("height", default=768, min=256, max=2048, step=8),
+                IO.Load3DCamera.Input("camera_info", optional=True,
+                                      tooltip="Selection camera; enables the silhouette fit."),
+                IO.Mask.Input("mask", optional=True,
+                              tooltip="Painted hole mask at width x height; enables the silhouette fit."),
+                IO.Float.Input("scale", default=1.0, min=0.05, max=10.0, step=0.01,
+                               tooltip="User scale on top of the fitted scale."),
+                IO.Float.Input("rot_x", default=0.0, min=-180.0, max=180.0, step=1.0,
+                               tooltip="Extra rotation about the hole normal (degrees)."),
+                IO.Float.Input("rot_y", default=0.0, min=-180.0, max=180.0, step=1.0,
+                               tooltip="Extra rotation about surface up (degrees)."),
+                IO.Float.Input("rot_z", default=0.0, min=-180.0, max=180.0, step=1.0,
+                               tooltip="Extra rotation about the tangent / part length axis (degrees)."),
+                IO.Float.Input("offset_x", default=0.0, min=-1.0, max=1.0, step=0.001,
+                               tooltip="User offset in splat-frame x (after seating)."),
+                IO.Float.Input("offset_y", default=0.0, min=-1.0, max=1.0, step=0.001),
+                IO.Float.Input("offset_z", default=0.0, min=-1.0, max=1.0, step=0.001),
+                IO.Boolean.Input("match_stats", default=True,
+                                 tooltip="Rescale part gaussian scales/opacities to the local remainder."),
+                IO.Boolean.Input("silhouette", default=True,
+                                 tooltip="Silhouette search when camera+mask are wired; else bbox scale."),
+                IO.Float.Input("max_search", default=1.25, min=1.0, max=2.5, step=0.05,
+                               tooltip="Upper scale-search bound as a multiple of s0."),
+            ],
+            outputs=[
+                IO.Splat.Output(display_name="splat"),
+                IO.Splat.Output(display_name="part"),
+                IO.String.Output(display_name="info"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, remainder, part, info, width=768, height=768, camera_info=None,
+                mask=None, scale=1.0, rot_x=0.0, rot_y=0.0, rot_z=0.0,
+                offset_x=0.0, offset_y=0.0, offset_z=0.0, match_stats=True,
+                silhouette=True, max_search=1.25) -> IO.NodeOutput:
+        t_all = time.perf_counter()
+        _require_b1(remainder, "JarJarSplatFitPart remainder")
+        _require_b1(part, "JarJarSplatFitPart part")
+        width, height = int(width), int(height)
+        dev = comfy.model_management.get_torch_device()
+        c, normal, _data, src = _parse_hole_info(info)
+        mpos, mscl, mrot, mop, msh, _mc, mn = splat_arrays(remainder)
+        ppos, pscl, prot, pop, psh, _pc, pn = splat_arrays(part)
+        if mn == 0:
+            raise ValueError("JarJarSplatFitPart got an empty remainder.")
+        if pn == 0:
+            raise ValueError("JarJarSplatFitPart got an empty part.")
+        mask_np = _mask_2d(mask, width, height) if mask is not None else None
+        use_silhouette = bool(silhouette) and camera_info is not None and mask_np is not None
+
+        # 1. part frame: +x -> normal, +y -> up, +z -> tangent (det +1)
+        t0 = time.perf_counter()
+        up_hint = _camera_up_hint(camera_info)
+        frame = plane_basis(normal, up_hint)
+        n = frame["normal"].astype(np.float64)
+        up = frame["up"].astype(np.float64)
+        tangent = frame["tangent"].astype(np.float64)
+        R_att = frame["matrix"]
+        p_np = ppos.detach().cpu().numpy().astype(np.float64)
+        pc = (p_np.min(0) + p_np.max(0)) * 0.5
+        part_local = p_np - pc
+        # Extents in the PART's own axes: x=depth(normal), y=up, z=length(tangent).
+        sz = part_local.max(0) - part_local.min(0)
+        oriented = part_local @ R_att.T             # world geometry (global axes)
+        if min(float(sz[1]), float(sz[2])) < 1e-6:
+            raise ValueError("part bbox is degenerate in the up/tangent axes")
+        m_np = mpos.detach().cpu().numpy().astype(np.float64)
+        union = np.concatenate([m_np, p_np], 0)
+        _lo, _hi, diag = bbox_of(union)
+        diagonal = max(float(diag), 1e-6)
+
+        # 2. local rim surface: intact surface in a ring just outside the hole
+        dist_hole = np.linalg.norm(m_np - c, axis=1)
+        kk = int(min(2000, mn))
+        near = np.argsort(dist_hole)[:kk]
+        r_hole_guess = float(src.get("radius", 0.0) or 0.0)
+        if r_hole_guess <= 1e-6:
+            # no radius in info: the nearest remaining splat is the hole rim
+            r_hole_guess = max(float(dist_hole.min()), 0.02 * diagonal)
+        rim_offset, surface_mode, ring_n = hole_rim_offset(
+            m_np, c, n, tangent, up, max(r_hole_guess, 1e-6),
+            camera_info=camera_info, width=width, height=height)
+        inset = 0.0005 * diagonal
+        target_d = rim_offset - inset
+        anchor = c + n * rim_offset
+        t_frame = time.perf_counter() - t0
+
+        # 3. hole extents along tangent/up
+        t0 = time.perf_counter()
+        extents = None
+        if use_silhouette:
+            extents = _mask_world_extents(mask_np, camera_info, anchor, n, tangent, up,
+                                          width, height)
+        if extents is None:
+            bmin = src.get("bbox_min")
+            bmax = src.get("bbox_max")
+            if bmin is not None and bmax is not None:
+                bmin = np.asarray(bmin, np.float64).reshape(3)
+                bmax = np.asarray(bmax, np.float64).reshape(3)
+                corners = np.array([[bmin[0] if i & 1 else bmax[0],
+                                     bmin[1] if i & 2 else bmax[1],
+                                     bmin[2] if i & 4 else bmax[2]] for i in range(8)])
+                du = (corners - c) @ tangent
+                dv = (corners - c) @ up
+                extents = {"width": float(du.max() - du.min()),
+                           "height": float(dv.max() - dv.min()), "plane": "hole_bbox"}
+            elif src.get("radius") is not None:
+                r = 2.0 * float(src["radius"])
+                extents = {"width": r, "height": r, "plane": "hole_radius"}
+        if extents is None:
+            raise ValueError("Fit Part cannot measure the hole; wire camera_info+mask or Cut info bbox.")
+        hole_w = max(float(extents["width"]), 1e-6)
+        hole_h = max(float(extents["height"]), 1e-6)
+        s0 = min(hole_w / float(sz[2]), hole_h / float(sz[1]))
+        s_bbox = math.hypot(hole_w, hole_h) / max(float(np.linalg.norm(sz)), 1e-9)
+        t_extent = time.perf_counter() - t0
+
+        # 4. silhouette search (scale anchored on the hole extents)
+        t0 = time.perf_counter()
+        ppos_d = ppos.to(dev)
+        pscl_d = pscl.to(dev)
+        prot_d = prot.to(dev)
+        pop_d = pop.to(dev)
+        target = (mask_np > 0.5) if mask_np is not None else None
+        target_area = int(target.sum()) if target is not None else 0
+        best = None
+        scale_steps = []
+        iou_bbox = None
+        px_j = None
+        z0 = None
+        if use_silhouette:
+            px_j, z0 = _uv_jacobian(camera_info, anchor, tangent, up, width, height, diagonal)
+            f = (min(width, height) / 2.0) / math.tan(
+                math.radians(float(camera_info.get("fov", 35.0) or 35.0)) / 2.0) * float(
+                camera_info.get("zoom", 1.0) or 1.0)
+            shift_w = 0.125 * max(hole_w, hole_h)
+            shift_px = int(round(shift_w * f / max(z0, 1e-6)))
+            shift_px = max(2, min(shift_px, max(4, min(width, height) // 6)))
+            steps = np.linspace(-shift_px, shift_px, 5).round().astype(int)
+            lo_s = 0.75 * s0
+            hi_s = max(float(max_search), 0.76) * s0
+            cand_scales = np.linspace(lo_s, hi_s, 5)
+            for s in cand_scales:
+                P = oriented * float(s)
+                dmin = float((P @ n).min())
+                P = P + anchor - n * dmin
+                alpha = _render_alpha(
+                    torch.as_tensor(P, dtype=torch.float32, device=dev), pop_d,
+                    pscl_d * float(s), prot_d, camera_info, width, height) > 0.05
+                area = int(alpha.sum())
+                step_best = None
+                for dy in steps:
+                    for dx in steps:
+                        S = np.roll(alpha, (int(dy), int(dx)), (0, 1))
+                        inter = int((S & target).sum())
+                        union_n = int((S | target).sum())
+                        iou = inter / max(union_n, 1)
+                        ratio = area / max(target_area, 1)
+                        score = iou - 0.35 * abs(ratio - 1.0)
+                        if step_best is None or score > step_best[0]:
+                            step_best = (score, iou, float(s), int(dx), int(dy),
+                                         ratio, area)
+                scale_steps.append({"scale": float(s), "iou": float(step_best[1]),
+                                    "score": float(step_best[0]),
+                                    "area_ratio": float(step_best[5]),
+                                    "shift_px": [step_best[3], step_best[4]]})
+                if best is None or step_best[0] > best[0]:
+                    best = step_best
+            # bbox-only baseline: uniform diagonal scale, no search
+            P = oriented * float(s_bbox)
+            dmin = float((P @ n).min())
+            P = P + anchor - n * dmin
+            alpha = _render_alpha(
+                torch.as_tensor(P, dtype=torch.float32, device=dev), pop_d,
+                pscl_d * float(s_bbox), prot_d, camera_info, width, height) > 0.05
+            inter = int((alpha & target).sum())
+            union_n = int((alpha | target).sum())
+            iou_bbox = inter / max(union_n, 1)
+        t_search = time.perf_counter() - t0
+
+        # 5. final transform: best scale/shift, then user scale/rot/offset
+        t0 = time.perf_counter()
+        if best is not None:
+            s_fit = best[2]
+            shift_px = (best[3], best[4])
+        else:
+            s_fit = float(s_bbox)
+            shift_px = (0, 0)
+        P = oriented * float(s_fit)
+        dmin = float((P @ n).min())
+        P = P + anchor - n * dmin
+        translation_world = [0.0, 0.0, 0.0]
+        if use_silhouette and (shift_px[0] or shift_px[1]):
+            delta = np.linalg.solve(px_j, np.array([shift_px[0], shift_px[1]], np.float64))
+            P = P + tangent[None] * delta[0] + up[None] * delta[1]
+            translation_world = [float(delta[0] * tangent[0] + delta[1] * up[0]),
+                                 float(delta[0] * tangent[1] + delta[1] * up[1]),
+                                 float(delta[0] * tangent[2] + delta[1] * up[2])]
+        R_user_local = _euler_matrix(math.radians(float(rot_x)),
+                                     math.radians(float(rot_y)),
+                                     math.radians(float(rot_z)))
+        # Euler in the hole frame (x=normal, y=up, z=tangent) -> global matrix
+        R_user = R_att @ R_user_local @ R_att.T
+        pivot = anchor
+        P = pivot + ((P - pivot) @ R_user.T) * float(scale)
+        dmin = float((P @ n).min())
+        target_abs = float(c @ n) + float(target_d)
+        P = P + n * (target_abs - dmin)
+        P = P + np.array([float(offset_x), float(offset_y), float(offset_z)], np.float64)
+        R_total = R_user @ R_att
+        R_total_t = torch.as_tensor(R_total, dtype=torch.float32, device=dev)
+        q_new = mat_to_quat(R_total_t[None] @ quat_to_mat(prot_d)).to(dev)
+        gscl = pscl_d * float(s_fit) * float(scale)
+        gop = pop_d.clone()
+        t_transform = time.perf_counter() - t0
+
+        # 6. match gaussian statistics to the local remainder
+        t0 = time.perf_counter()
+        rem_med_scale = float(np.median(np.linalg.norm(
+            mscl.detach().cpu().numpy()[near], axis=1)))
+        rem_med_op = float(np.median(mop.detach().cpu().numpy()[near]))
+        part_med_scale = float(gscl.norm(dim=1).median())
+        part_med_op = float(gop.median())
+        ratio_scale = rem_med_scale / max(part_med_scale, 1e-9)
+        ratio_op = rem_med_op / max(part_med_op, 1e-9)
+        applied_scale_ratio = 1.0
+        applied_op_ratio = 1.0
+        if bool(match_stats):
+            applied_scale_ratio = float(np.clip(ratio_scale, 0.25, 4.0))
+            gscl = gscl * applied_scale_ratio
+            applied_op_ratio = float(np.clip(ratio_op, 0.25, 2.0))
+            gop = (gop * applied_op_ratio).clamp(0.0, 1.0)
+        t_stats = time.perf_counter() - t0
+
+        # 7. outputs
+        t0 = time.perf_counter()
+        part_out = make_splat(torch.as_tensor(P, dtype=torch.float32, device=dev),
+                              gscl, q_new, gop, psh.to(dev), part)
+        merged = merge_splats(remainder, part_out)
+        t_merge = time.perf_counter() - t0
+
+        t_final = time.perf_counter() - t_all
+        d_rel = (P @ n) - float(c @ n)
+        ext_tan = float(((P - c) @ tangent).max() - ((P - c) @ tangent).min())
+        ext_up = float(((P - c) @ up).max() - ((P - c) @ up).min())
+        out = {
+            "node": "JarJarSplatFitPart",
+            "hole": {
+                "center": _vec(c), "normal": _vec(n), "up": _vec(up),
+                "tangent": _vec(tangent), "surface_offset": float(rim_offset),
+                "surface_mode": surface_mode, "ring_points": int(ring_n),
+                "hole_radius_guess": float(r_hole_guess),
+                "anchor": _vec(anchor), "target_depth": float(target_d),
+                "inset": float(inset), "frame": "splat",
+            },
+            "counts": {
+                "remainder": mn, "part_in": pn, "part_out": int(P.shape[0]),
+                "merged": derived_counts(merged)[0],
+                "sh_bands": int(psh.shape[1]),
+                "layout": "remainder rows first, then part",
+            },
+            "part_frame": {
+                "bbox_size_local": [float(v) for v in sz],
+                "attachment_matrix_det": float(np.linalg.det(R_att)),
+                "matrix_columns": {"x": _vec(R_att[:, 0]), "y": _vec(R_att[:, 1]),
+                                   "z": _vec(R_att[:, 2])},
+            },
+            "fit": {
+                "mode": "silhouette" if use_silhouette else "bbox",
+                "silhouette_requested": bool(silhouette),
+                "hole_extents": {"width": hole_w, "height": hole_h,
+                                 "source": extents.get("plane", "unknown")},
+                "scale_anchor_s0": float(s0),
+                "scale_bbox_baseline": float(s_bbox),
+                "scale_used": float(s_fit),
+                "scale_user": float(scale),
+                "scale_final": float(s_fit * float(scale)),
+                "iou_final": float(best[1]) if best is not None else None,
+                "iou_bbox_baseline": None if iou_bbox is None else float(iou_bbox),
+                "iou_s0": next((float(v["iou"]) for v in scale_steps
+                                if abs(v["scale"] - s0) < 1e-9), None),
+                "score": float(best[0]) if best is not None else None,
+                "area_ratio": float(best[5]) if best is not None else None,
+                "translation_px": [int(shift_px[0]), int(shift_px[1])],
+                "translation_world": translation_world,
+                "scale_steps": scale_steps,
+                "max_search": float(max_search),
+            },
+            "placement": {
+                "part_depth_min": float(d_rel.min()),
+                "part_depth_max": float(d_rel.max()),
+                "part_depth_rel_surface": float(d_rel.min() - rim_offset),
+                "extent_tangent": ext_tan, "extent_up": ext_up,
+                "horizontal": bool(ext_tan > ext_up),
+            },
+            "stats": {
+                "match_stats": bool(match_stats),
+                "remainder_median_scale": rem_med_scale,
+                "remainder_median_opacity": rem_med_op,
+                "part_median_scale_before": part_med_scale,
+                "part_median_opacity_before": part_med_op,
+                "ratio_scale": float(ratio_scale),
+                "ratio_opacity": float(ratio_op),
+                "applied_scale_ratio": float(applied_scale_ratio),
+                "applied_opacity_ratio": float(applied_op_ratio),
+                "part_median_scale_after": float(gscl.norm(dim=1).median()),
+                "part_median_opacity_after": float(gop.median()),
+            },
+            "runtime_s": {
+                "frame": round(t_frame, 4), "extents": round(t_extent, 4),
+                "silhouette_search": round(t_search, 4),
+                "transform": round(t_transform, 4), "stats": round(t_stats, 4),
+                "merge": round(t_merge, 4), "total": round(t_final, 4),
+            },
+        }
+        log.info("Splat Fit Part: %d part, mode=%s, scale %.4f, IoU %s, %.2f s",
+                 pn, out["fit"]["mode"], s_fit,
+                 "n/a" if best is None else f"{best[1]:.3f}", t_final)
+        return IO.NodeOutput(merged, part_out, json.dumps(out, indent=2))
 
 
 # --------------------------------------------------------------------------- Select View
@@ -1084,6 +1846,8 @@ NODE_CLASS_MAPPINGS = {
     "JarJarSplatRegionRetexture": JarJarSplatRegionRetexture,
     "JarJarSplatTexelSplit": JarJarSplatTexelSplit,
     "JarJarSplatBakeArbitraryViews": JarJarSplatBakeArbitraryViews,
+    "JarJarSplatHoleBackfill": JarJarSplatHoleBackfill,
+    "JarJarSplatFitPart": JarJarSplatFitPart,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "JarJarSplatSelectView": "JarJar: Splat Select View",
@@ -1093,4 +1857,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "JarJarSplatRegionRetexture": "JarJar: Splat Region Retexture",
     "JarJarSplatTexelSplit": "JarJar: Splat Texel Split",
     "JarJarSplatBakeArbitraryViews": "JarJar: Splat Bake Arbitrary Views",
+    "JarJarSplatHoleBackfill": "JarJar: Splat Hole Backfill",
+    "JarJarSplatFitPart": "JarJar: Splat Fit Part",
 }

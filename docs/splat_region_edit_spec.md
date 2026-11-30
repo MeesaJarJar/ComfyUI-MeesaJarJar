@@ -434,4 +434,69 @@ optimise colour through sigmoid, and report **held-out** PSNR.
   `JarJarSplatHoleBackfill`: when present, sample graft colours from it; when
   absent, fall back to screen-space nearest/inpaint and say so in stats.
 
+### 2026-11-29 — P2 hole backfill + fit part (implemented, measured)
+
+Chest front bail: az=0, elevation 10, fov 45, 768x768, auto-frame radius
+`0.5*diag/tan(fov/2)*1.15`; mask ellipse `(445, 523, 50, 45)`, grow 0.012,
+grow_px 2, colour affinity 0 (full assembly), max 15000; cut margin 0.008,
+collar 0.015. Select **4,720**, cut remainder **256,470**, removed 986, Cut
+collar **2,136**.
+
+`JarJarSplatHoleBackfill` with an image plate (cv2 Telea of the full render,
+masked by the region alpha):
+- reconstructed collar 2,753; uv grid 2,779 points/layer at **0.00442**
+  spacing (median collar radius), grow 0.0151; 2 layers -> **5,558 graft**,
+  merged **262,028**, remainder bit-identical.
+- surface frame `ring_visible` (visible remainder in a ring just outside the
+  hole, 90th percentile); rim offset **+0.0182**, hole radius 0.1157, det 1.0.
+- alpha coverage of the removed region **1.000** (min 0.9998); runtime
+  **0.235 s**. Colour `image_bilinear`, mean RGB **0.293/0.222/0.178**.
+- no-image fallback: `cv2_telea_bilinear`, mean **0.287/0.218/0.176**, 0.48 s.
+- **Appearance, not geometry, is still the limit.** The cv2 plate is dark at
+  the top because the hole's top boundary is the iron band/shadow; the graft
+  copies that and reads as a shadow. This confirms the earlier finding: a
+  generative plate is the production path.
+- First feather version faded the graft *inside* the hole (alpha ~0.9 at the
+  rim), so the dark chest interior showed through the top. Feathering only in
+  the overlap band **outside** the region hull fixed the coverage. Key lesson:
+  opacity must be 1 over the hole and ramp down over the cut margin.
+
+`JarJarSplatFitPart` with the same camera/mask (part 64,800, bbox
+`0.312 x 0.278 x 0.996`, +x front):
+- hole extents from the mask unprojected onto the surface plane:
+  0.1945 x 0.1780. `s0 = min(0.1945/0.996, 0.1780/0.2775)` = **0.1953**.
+- the search picked **0.2441 = 1.25*s0**. IoU **0.2221** vs the uniform
+  bbox-diagonal baseline **0.2220** (tie) and s0 **0.2001**; area ratio
+  **0.315**. A thin bail covers only 31% of the plate-shaped mask, so the
+  area penalty is monotonic in scale and the search saturates at the upper
+  bound. For a bail in a plate hole the anchor is what keeps the length
+  honest; IoU is not a discriminator. A non-uniform bbox fill would score
+  higher and look wrong (the gameable case the anchor prevents).
+- surface anchor: rim offset **+0.0214** (visible ring, 90th pct), inset
+  0.0008. Part depth **0.0206..0.0967** along the normal relative to the hole
+  centre: the rear sits flush on the panel, the mount/bar front is 7.6 cm
+  proud. Tangent extent 0.243 vs up 0.068 -> **horizontal**.
+- `match_stats`: local remainder (graft included) median scale **0.0114** /
+  opacity **0.65**; part median 0.00071. Raw scale ratio **16.0**, clamped
+  to 4.0 (0.00285), opacity ratio 0.65. TripoSplat parts are ~10x denser
+  than the chest; an unclamped 16x match would fatten the part into a blob.
+- gaussian rotations are rotated (max quat delta 1.436); SH K=4 preserved on
+  the part; runtime **0.36 s** at 65k part / 262k remainder.
+- Render inspection: the hole is closed around the part (alpha 1.000), the
+  part sits on the panel and is horizontal; the dark backfill plate remains
+  visible above the bar as a shadow-like smear (the generative-plate gap).
+
+
+### 2026-11-29 — background-plate inpainting
+
+SD1.5 inpaint on a 512 crop around the handle, prompt "antique wooden chest
+front, horizontal wood planks, dark iron strap, **no handle, no metal loop**",
+30 steps, cfg 7.5, produced a **new metal hasp/lock** instead of bare wood. The
+model is strongly biased to put hardware in a chest-front hole. For a clean
+backfill plate, either mask a larger area and prompt for flat planks, use an
+image-edit model with an explicit removal instruction (Flux 2 edit), or clone a
+clean symmetric region. The node supports an arbitrary image, so this is a
+workflow choice, not a code limitation.
+
+
 

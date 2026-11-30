@@ -1,4 +1,4 @@
-# Splat region editing (P0 + P1)
+﻿# Splat region editing (P0 + P1 + P2)
 
 Non-destructive, region-scoped editing for gaussian splats. Select a part from a
 painted 2D view, cut it out, plan region-centric views, bake generated views back
@@ -19,6 +19,8 @@ All edit nodes accept **batch size 1** and preserve SH bands above 0.
 | `JarJar: Splat Region Retexture` | Bake target images onto the region only (feather + strength + light preservation). |
 | `JarJar: Splat Texel Split` | Split region gaussians to a target on-screen radius; sample child colour from the views. |
 | `JarJar: Splat Bake Arbitrary Views` | Whole-model bake from any camera list (e.g. `coverage_json`). |
+| `JarJar: Splat Hole Backfill` | Close a cut hole with a feathered Gaussian skin graft; colours from an optional plate. |
+| `JarJar: Splat Fit Part` | Attach a generated part into the hole (part frame, silhouette scale search, surface seating). |
 
 ## Stock-ComfyUI flow
 
@@ -48,11 +50,39 @@ All edit nodes accept **batch size 1** and preserve SH bands above 0.
      and says so in `stats`.
 9. `Splat Texel Split` (optionally) with the retextured region and the same
    images/cameras to increase texture density before saving.
-10. `JarJar: Save Splat PLY` (core nodes) or `Splat Bake Arbitrary Views` for a
+10. `Save Splat` (core nodes) or `Splat Bake Arbitrary Views` for a
     whole-model retexture from `coverage_json` cameras.
 
 The `splat` outputs are merged as **remainder rows first, then region/children**,
 so the untouched geometry is a leading bit-identical block.
+
+## Replace a part with a generated splat (P2)
+
+1. Run the select/cut flow above on the handle you want to replace.
+2. Generate a part image (Flux/SDXL) and turn it into a splat with TripoSplat.
+3. Optionally inpaint the hole in the Select View image (generative inpaint is
+   the production path; `cv2.inpaint` works for tests but stays dark on iron).
+4. `Splat Hole Backfill` with the cut `remainder`, removed `region`, the same
+   `camera_info`/W/H, the plate as `image`, and (optionally) the painted `mask`.
+   - `density` multiplies the median collar spacing (higher = coarser grid;
+     points are clamped to 200k).
+   - `layers` puts 1-4 copies behind the rim at 0.002..0.01x the bbox diagonal.
+   - Opacity is 1 over the region hull and feathers only in the band that
+     overlaps the collar, so the hole cannot show through at the rim.
+   - Without `image` the node inpaints the pre-cut full splat in screen space and
+     reports `cv2_telea_bilinear` / `render_horizontal_nearest` in `info`.
+5. `Splat Fit Part` with the backfilled splat, the part, the Cut `info`, and the
+   same camera/mask for the silhouette fit.
+   - Part frame: TripoSplat emits the image plane on y-z with +x front, so
+     `+x -> hole normal`, `+y -> surface up`, `+z -> tangent`; the part's
+     gaussians are rotated by the same matrix.
+   - Scale is anchored to `s0 = min(hole_w/part_w, hole_h/part_h)` and searched
+     over `0.75..max_search * s0`, scoring `IoU - 0.35*|area_ratio-1|` with a
+     ~0.25x-hole translation search.
+   - The rear is seated on the measured rim surface (never along the part's
+     length axis); `scale`, `rot_x/y/z` (hole axes) and `offset_x/y/z` apply on
+     top. `match_stats` matches gaussian scale/opacity to the local remainder.
+6. Save the merged splat, or feed `part` to a later Local Fit stage.
 
 ## Region Views framing
 
@@ -85,6 +115,40 @@ Asset: `ComfyUI_TripoSplat_00001_.ply`; P0 front camera, mask ellipse
 Full JSON: `D:\ComfyUIPortable\ComfyUI\output\splat_region_p1\result.json`.
 Re-run with `D:\ComfyUIPortable\python_embeded\python.exe tests\splat_region_p1.py`.
 
+### P2 hole backfill + fit part (front bail, az=0)
+
+Camera: az 0, elevation 10, fov 45, 768; mask ellipse `(445, 523, 50, 45)`,
+grow 0.012, colour affinity 0, cut margin 0.008 / collar 0.015. Select 4,720,
+cut remainder 256,470. Part: `handle_splat_00001.ply`, 64,800 gaussians,
+bbox `0.312 x 0.278 x 0.996` (+x front).
+
+| Measurement | Value |
+|---|---:|
+| Backfill collar / grid per layer / layers | 2,753 / 2,779 / 2 |
+| Backfill graft / merged | 5,558 / 262,028 |
+| Backfill spacing / grow / rim offset | 0.00442 / 0.0151 / +0.0182 |
+| Backfill hole alpha coverage (min) | 1.000 (0.9998) |
+| Backfill runtime (image / fallback) | 0.235 s / 0.480 s |
+| Plate colour mean (image) | 0.293 / 0.222 / 0.178 |
+| Fit s0 / scale used | 0.1953 / 0.2441 (1.25*s0) |
+| Fit IoU (final / bbox baseline / s0) | 0.2221 / 0.2220 / 0.2001 |
+| Fit area ratio | 0.315 |
+| Fit surface offset / inset | +0.0214 / 0.0008 |
+| Part depth along the normal (min..max) | 0.0206 .. 0.0967 |
+| Part tangent / up extent | 0.243 / 0.068 (horizontal) |
+| match_stats scale ratio (raw / applied) | 16.0 / 4.0 |
+| Fit runtime (65k part / 262k remainder) | 0.36 s |
+
+Full JSON: `D:\ComfyUIPortable\ComfyUI\output\splat_region_p2\result.json`.
+Re-run with `D:\ComfyUIPortable\python_embeded\python.exe tests/splat_region_p2.py`.
+
+**Known limit.** `cv2.inpaint` of the hole stays dark on the iron band and its
+shadow, so the backfilled plate reads as a shadow above the new handle. The
+geometry is fully closed (alpha 1.000); the production path is a generative
+inpaint passed as `image`. Also, a thin bail covers only 31% of a plate-shaped
+mask, so the silhouette score saturates at the upper scale bound and ties the
+bbox baseline; the anchored width, not IoU, is what keeps the part honest.
+
 ## Implementation notes
 
 - **Close-up rendering needs culling.** The core rasterizer slabs the whole splat
@@ -102,3 +166,4 @@ Re-run with `D:\ComfyUIPortable\python_embeded\python.exe tests\splat_region_p1.
   0.98-opacity parent to 0.12 per child; four overlapping children composite to
   0.41 instead of 0.98. Children use `1-(1-a)^(1/n)` instead (identical to first
   order for small alpha). Measured: 22.48 dB vs 20.03 dB for the literal divide.
+

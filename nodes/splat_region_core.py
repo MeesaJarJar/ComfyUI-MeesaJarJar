@@ -17,6 +17,11 @@ P1 adds: look-at camera construction, deterministic region cameras, liberal
 bake (with facing/inverse-depth weights and a hole-perfect depth test), the
 luminance frequency split, feather weights, texel-split children and the
 contact sheet composite.
+
+P2 adds: matrix->quaternion (for rotating a part's gaussians), the hole
+surface frame shared by backfill and part fitting, a convex-hull uv grid for
+the skin graft, and the screen-space colour fallbacks (cv2 inpaint or a
+same-row nearest-valid sample).
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy import ndimage
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, cKDTree
 
 C0 = 0.28209479177387814   # SH band-0 constant (DC -> base RGB)
 EPS = 1e-8
@@ -48,6 +53,9 @@ __all__ = [
     "psnr_from_sums", "feather_alpha", "knn_mean",
     "preserve_luminance", "max_projected_radius", "split_parents",
     "hole_mask", "contact_sheet", "world_to_splat", "splat_to_world",
+    "mat_to_quat", "plane_basis", "hole_surface_frame", "uv_convex_grid",
+    "inpaint_plate", "horizontal_valid_sample", "hole_rim_offset",
+    "hull_signed_distance",
 ]
 
 
@@ -799,7 +807,9 @@ def merge_splats(*splats):
     pos = torch.cat([g.positions[0, :derived_counts(g)[0]].to(dev) for g in gs], 0)
     scl = torch.cat([g.scales[0, :derived_counts(g)[0]].to(dev) for g in gs], 0)
     rot = torch.cat([g.rotations[0, :derived_counts(g)[0]].to(dev) for g in gs], 0)
-    op = torch.cat([g.opacities[0, :derived_counts(g)[0]].to(dev) for g in gs], 0)
+    # tolerate legacy (B,N) opacities as well as the spec's (B,N,1)
+    op = torch.cat([g.opacities[0, :derived_counts(g)[0]].reshape(-1, 1).to(dev)
+                    for g in gs], 0)
     sh = torch.cat([pad_sh(g.sh[0, :derived_counts(g)[0]].to(dev), k) for g in gs], 0)
     return type(gs[0])(pos[None], scl[None], rot[None], op[None], sh[None], counts=None)
 
@@ -1214,3 +1224,394 @@ def contact_sheet(images, masks, cols: int = 3, tint=(1.0, 0.12, 0.78),
         r, c = divmod(i, cols)
         canvas[r * h:(r + 1) * h, c * w:(c + 1) * w] = tile
     return canvas.clamp(0.0, 1.0)
+
+
+# --------------------------------------------------------------------------- P2 rotation
+def mat_to_quat(m) -> torch.Tensor:
+    """(N, 3, 3) rotation matrices -> (N, 4) wxyz, inverse of ``quat_to_mat``.
+
+    Uses the same stable four-candidate construction as the P1 numpy helper
+    (pick the largest diagonal candidate instead of dividing by a small
+    trace). Input need not be perfectly orthonormal; the result is normalised.
+    """
+    r = torch.as_tensor(m, dtype=torch.float32).reshape(-1, 3, 3).to(torch.float64)
+    if r.shape[0] == 0:
+        return torch.zeros(0, 4, dtype=torch.float32)
+    m00, m01, m02 = r[:, 0, 0], r[:, 0, 1], r[:, 0, 2]
+    m10, m11, m12 = r[:, 1, 0], r[:, 1, 1], r[:, 1, 2]
+    m20, m21, m22 = r[:, 2, 0], r[:, 2, 1], r[:, 2, 2]
+    q2 = torch.stack([1 + m00 + m11 + m22, 1 + m00 - m11 - m22,
+                      1 - m00 + m11 - m22, 1 - m00 - m11 + m22], -1)
+    cand = torch.stack([
+        torch.stack([q2[:, 0], m21 - m12, m02 - m20, m10 - m01], -1),
+        torch.stack([m21 - m12, q2[:, 1], m10 + m01, m02 + m20], -1),
+        torch.stack([m02 - m20, m10 + m01, q2[:, 2], m12 + m21], -1),
+        torch.stack([m10 - m01, m02 + m20, m12 + m21, q2[:, 3]], -1),
+    ], 1)                                             # (N, 4, 4) candidates
+    idx = q2.argmax(-1)
+    q = cand[torch.arange(r.shape[0], device=r.device), idx]
+    q = q / q.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    return q.to(torch.float32)
+
+
+# --------------------------------------------------------------------------- P2 hole frame
+def plane_basis(normal, up_hint=None) -> dict:
+    """Orthonormal surface frame from a normal and an up hint.
+
+    Returns ``normal``, ``up`` (up_hint projected into the plane), ``tangent``
+    (``normal x up``) and ``matrix`` whose columns are
+    ``[normal, up, tangent]`` (det +1). This is the part attachment frame:
+    part ``+x -> normal``, ``+y -> up``, ``+z -> tangent``.
+    ``up_hint`` defaults to the splat-frame world up ``(0, -1, 0)``.
+    """
+    n = np.asarray(normal, np.float64).reshape(3)
+    n = n / max(float(np.linalg.norm(n)), EPS)
+    h = (np.array([0.0, -1.0, 0.0]) if up_hint is None
+         else np.asarray(up_hint, np.float64).reshape(3))
+    h = h - n * float(n @ h)
+    if float(np.linalg.norm(h)) < 1e-5:
+        # up hint parallel to the normal: pick the least-aligned world axis
+        cand = np.eye(3)[int(np.argmin(np.abs(n)))]
+        h = cand - n * float(n @ cand)
+    up = h / max(float(np.linalg.norm(h)), EPS)
+    tan = np.cross(n, up)
+    tan = tan / max(float(np.linalg.norm(tan)), EPS)
+    up = np.cross(tan, n)                    # re-orthogonalise (numerical)
+    up = up / max(float(np.linalg.norm(up)), EPS)
+    mat = np.stack([n, up, tan], 1)
+    return {"normal": n.astype(np.float32), "up": up.astype(np.float32),
+            "tangent": tan.astype(np.float32), "matrix": mat.astype(np.float64),
+            "det": float(np.linalg.det(mat))}
+
+
+def hole_rim_offset(points, center, normal, tangent, up, r_hole,
+                    camera_info=None, width=None, height=None,
+                    band=(1.15, 2.1), percentile: float = 90.0) -> tuple:
+    """Depth of the intact surface around a hole, relative to its centre.
+
+    Samples the remainder in a ring just outside the hole radius, drops the
+    cut wall / interior (anything more than ``0.5*r_hole`` behind the centre),
+    and optionally keeps only camera-visible points (so a back wall seen
+    through the hole cannot win). Returns
+    ``(offset_along_normal, mode, point_count)``.
+
+    The 90th percentile is the outer panel surface: the median of a ring on a
+    curved, cut panel is biased toward the cut walls, while the maximum picks
+    up protruding straps. Used by both P2 nodes so they agree on where the
+    surface is.
+    """
+    p = np.asarray(points, np.float64).reshape(-1, 3)
+    c = np.asarray(center, np.float64).reshape(3)
+    n = np.asarray(normal, np.float64).reshape(3)
+    t = np.asarray(tangent, np.float64).reshape(3)
+    u = np.asarray(up, np.float64).reshape(3)
+    r = max(float(r_hole), 1e-6)
+    d = (p - c) @ n
+    lat = np.hypot((p - c) @ t, (p - c) @ u)
+    m = ((lat >= float(band[0]) * r) & (lat <= float(band[1]) * r)
+         & (d > -0.5 * r))
+    mode = "ring"
+    if camera_info is not None and width and height and len(p):
+        try:
+            bufs = centre_buffers(torch.as_tensor(p, dtype=torch.float32), camera_info,
+                                  int(width), int(height))
+            proj = bufs["proj"]
+            z = proj["z"].detach().cpu().numpy()
+            px = proj["px"].detach().cpu().numpy()
+            py = proj["py"].detach().cpu().numpy()
+            front = bufs["depth_near"].reshape(-1)[torch.as_tensor(
+                py * int(width) + px)].detach().cpu().numpy()
+            tol = max(0.01 * float(r), 1e-4)
+            vis = (z <= front + tol) & proj["valid"].detach().cpu().numpy()
+            if (m & vis).sum() >= 32:
+                m = m & vis
+                mode = "ring_visible"
+        except Exception:
+            mode = "ring"
+    if int(m.sum()) < 64:
+        m = (lat <= float(band[1]) * r) & (d > -0.5 * r)
+        mode += "_wide"
+    if int(m.sum()) < 16:
+        return 0.0, "fallback_zero", int(m.sum())
+    return float(np.percentile(d[m], float(percentile))), mode, int(m.sum())
+
+
+def hole_surface_frame(region_points, remainder_points, region_scales=None,
+                       up_hint=None, k: int = 16, camera_info=None,
+                       width=None, height=None) -> dict:
+    """Local surface frame + collar ring for a cut hole (shared P2 helper).
+
+    The normal is the mean of kNN PCA normals over the region, sign-flipped
+    away from the asset bbox centre (exactly like ``Cut Region``). The collar
+    is the remainder band within a few gaussian radii of the region (this node
+    pair does not receive the Cut collar output). ``rim_d`` is the depth of the
+    intact surface in a ring just outside the hole, relative to the region
+    centre -- i.e. the plane the part/graft should sit on.
+    """
+    rp = np.asarray(region_points, np.float32).reshape(-1, 3)
+    mp = np.asarray(remainder_points, np.float32).reshape(-1, 3)
+    if len(rp) == 0:
+        raise ValueError("hole_surface_frame: empty region")
+    union = np.concatenate([rp, mp], 0) if len(mp) else rp.copy()
+    lo, hi, diag = bbox_of(union)
+    diagonal = max(float(diag), 1e-6)
+    asset_center = (lo + hi) * 0.5
+    tree = cKDTree(union.astype(np.float64))
+    normals = knn_pca_normals(rp, tree, union, k=k)
+    frame = pca_frame(rp, normals=normals, outward_from=asset_center)
+    n = np.asarray(frame["normal"], np.float64)
+    basis = plane_basis(n, up_hint)
+    n = basis["normal"].astype(np.float64)
+    tangent = basis["tangent"].astype(np.float64)
+    up = basis["up"].astype(np.float64)
+
+    if region_scales is not None and len(region_scales):
+        med_sigma = float(np.median(np.linalg.norm(
+            np.asarray(region_scales, np.float64), axis=1)))
+    else:
+        med_sigma = 0.0025 * diagonal
+    med_sigma = max(med_sigma, 1e-6)
+
+    if len(mp):
+        rtree = cKDTree(rp.astype(np.float64))
+        dist_all, _ = rtree.query(mp, k=1, workers=-1)
+        # The cut margin removed everything closer, so the minimum is exactly
+        # the gap the graft has to bridge to reach the collar.
+        gap = float(dist_all.min())
+        # Match the Cut collar band width (margin + 0.02*diag) so the copied
+        # scale/rotation statistics are not biased toward the cut wall.
+        r_collar = gap + 0.02 * diagonal
+        r_collar = max(r_collar, 2.0 * gap, 4.0 * med_sigma)
+        r_collar = min(r_collar, 0.08 * diagonal)
+        collar_idx = np.flatnonzero(dist_all <= r_collar + 1e-9)
+        if collar_idx.size < 32:
+            kk = min(512, len(mp))
+            near = np.argsort(np.linalg.norm(mp - frame["center"], axis=1))[:kk]
+            collar_idx = np.sort(near)
+    else:
+        gap = 0.0
+        r_collar = 0.0
+        collar_idx = np.zeros(0, np.int64)
+    collar = mp[collar_idx].astype(np.float32) if collar_idx.size else np.zeros(
+        (0, 3), np.float32)
+
+    r_hole = float(np.percentile(np.hypot(
+        (rp.astype(np.float64) - frame["center"]) @ tangent,
+        (rp.astype(np.float64) - frame["center"]) @ up), 95)) if len(rp) else 0.0
+    if len(mp):
+        rim_d, surface_mode, ring_n = hole_rim_offset(
+            mp, frame["center"], n, tangent, up, r_hole,
+            camera_info=camera_info, width=width, height=height)
+    else:
+        rim_d, surface_mode, ring_n = 0.0, "no_remainder", 0
+    return {
+        "center": frame["center"].astype(np.float32),
+        "normal": basis["normal"], "up": basis["up"], "tangent": basis["tangent"],
+        "matrix": basis["matrix"], "det": basis["det"],
+        "rim_d": float(rim_d), "surface_mode": surface_mode, "ring_points": int(ring_n),
+        "r_hole": float(r_hole),
+        "collar": collar, "collar_index": collar_idx,
+        "collar_distance": (np.zeros(0, np.float32) if not len(mp)
+                            else np.sort(dist_all[dist_all <= r_collar])),
+        "gap": float(gap), "r_collar": float(r_collar),
+        "med_sigma": float(med_sigma), "bbox_diag": diagonal,
+        "asset_center": asset_center.astype(np.float32),
+        "region_frame": frame,
+    }
+
+
+# --------------------------------------------------------------------------- P2 graft grid
+def uv_convex_grid(points_uv, spacing: float, grow: float = 0.0,
+                   max_points: int = 200000) -> dict:
+    """Square grid over a 2D convex hull, optionally expanded outward.
+
+    ``grow`` offsets every hull half-plane outward (a convex Minkowski-ish
+    dilation), so the graft can overlap the cut margin between the region and
+    the collar. The grid spacing doubles as needed when the point count would
+    exceed ``max_points`` (the spec's 200k clamp).
+    """
+    uv = np.asarray(points_uv, np.float64).reshape(-1, 2)
+    lo, hi = uv.min(0), uv.max(0)
+    span = np.maximum(hi - lo, 1e-6)
+    sp = max(float(spacing), 1e-6)
+    used_hull = False
+    try:
+        if len(uv) >= 3:
+            hull = ConvexHull(uv)
+            eq = hull.equations
+            nrm = np.linalg.norm(eq[:, :2], axis=1)
+            eq = eq / nrm[:, None]
+            used_hull = True
+        else:
+            raise ValueError("degenerate")
+    except Exception:
+        eq = None
+        used_hull = False
+    pts = np.zeros((0, 2), np.float64)
+    for _ in range(12):
+        xs = np.arange(lo[0] - grow, hi[0] + grow + sp, sp)
+        ys = np.arange(lo[1] - grow, hi[1] + grow + sp, sp)
+        if xs.size == 0 or ys.size == 0:
+            break
+        gx, gy = np.meshgrid(xs, ys, indexing="xy")
+        cand = np.stack([gx.ravel(), gy.ravel()], -1)
+        if used_hull:
+            inside = (cand @ eq[:, :2].T + eq[:, 2][None, :] <= grow + 1e-9).all(1)
+            pts = cand[inside]
+        else:
+            pts = cand
+        if pts.shape[0] <= int(max_points):
+            break
+        sp *= math.sqrt(pts.shape[0] / float(max_points))
+    if pts.shape[0] > int(max_points):        # final hard guard
+        take = np.linspace(0, pts.shape[0] - 1, int(max_points)).astype(np.int64)
+        pts = pts[take]
+    return {"uv": pts.astype(np.float32), "spacing": float(sp),
+            "grow": float(grow), "hull_area": float(
+                span[0] * span[1] * (0.785 if used_hull else 1.0)),
+            "used_hull": bool(used_hull)}
+
+
+def hull_signed_distance(points_uv, hull_uv) -> np.ndarray:
+    """Signed distance of 2D points to a convex hull (positive outside).
+
+    Inside the hull the value is the (negative) distance to the nearest edge;
+    outside it is the distance to the expanded polygon edge. Used to keep the
+    graft opaque over the hole and feather only where it overlaps the collar.
+    """
+    pts = np.asarray(points_uv, np.float64).reshape(-1, 2)
+    hull = np.asarray(hull_uv, np.float64).reshape(-1, 2)
+    if len(pts) == 0:
+        return np.zeros(0, np.float64)
+    try:
+        if len(hull) < 3:
+            raise ValueError("degenerate hull")
+        eq = ConvexHull(hull).equations
+    except Exception:
+        # axis-aligned bbox fallback
+        lo, hi = hull.min(0), hull.max(0)
+        d = np.maximum(np.maximum(lo[None] - pts, pts - hi[None]), 0.0)
+        inside = np.all((pts >= lo[None]) & (pts <= hi[None]), axis=1)
+        out = np.linalg.norm(d, axis=1)
+        if inside.any():
+            out[inside] = -np.minimum(
+                np.minimum(pts[inside] - lo[None], hi[None] - pts[inside]), axis=1).min(1)
+        return out.astype(np.float32)
+    nrm = np.linalg.norm(eq[:, :2], axis=1)
+    eq = eq / nrm[:, None]
+    vals = pts @ eq[:, :2].T + eq[:, 2][None, :]
+    return vals.max(1).astype(np.float32)
+
+
+# --------------------------------------------------------------------------- P2 colour fallback
+def _as_hwc(image):
+    if torch.is_tensor(image):
+        a = image.detach().float().cpu().numpy()
+    else:
+        a = np.asarray(image, np.float32)
+    a = np.asarray(a, np.float32)
+    while a.ndim > 3 and a.shape[0] == 1:
+        a = a[0]
+    if a.ndim == 2:
+        a = np.repeat(a[..., None], 3, -1)
+    if a.ndim != 3 or a.shape[-1] < 3:
+        raise ValueError(f"image must be (H,W,3), got {a.shape}")
+    return np.ascontiguousarray(a[..., :3], np.float32)
+
+
+def _row_nearest_plate(image, hole_mask):
+    """Replace masked pixels with the nearest valid pixel in the same row.
+
+    Rows without a valid pixel borrow the nearest valid row. Returns
+    ``(filled_image, moved_fraction, max_shift_px, fallback_rows)``.
+    """
+    img = _as_hwc(image).copy()
+    m = np.asarray(hole_mask).astype(bool)
+    h, w = m.shape
+    valid_rows = np.flatnonzero((~m).any(1))
+    if valid_rows.size == 0:
+        fill = np.median(img.reshape(-1, 3), axis=0).astype(np.float32)
+        img[m] = fill
+        return img, 1.0, float(w), 0
+    moves = []
+    fallback_rows = 0
+    for r in np.unique(np.nonzero(m)[0]):
+        cols = np.flatnonzero(~m[r])
+        row = r
+        if cols.size == 0:
+            row = int(valid_rows[int(np.argmin(np.abs(valid_rows - r)))])
+            cols = np.flatnonzero(~m[row])
+            fallback_rows += 1
+        targets = np.flatnonzero(m[r])
+        pos = np.searchsorted(cols, targets)
+        left = cols[np.clip(pos - 1, 0, len(cols) - 1)]
+        right = cols[np.clip(pos, 0, len(cols) - 1)]
+        pick = np.where(np.abs(left - targets) <= np.abs(right - targets), left, right)
+        img[r, targets] = img[row, pick]
+        moves.append(np.abs(pick - targets))
+    moved = np.concatenate(moves) if moves else np.zeros(0)
+    return (img, float(m.sum()) / max(float((~m).sum() + m.sum()), 1.0),
+            float(moved.max()) if moved.size else 0.0, int(fallback_rows))
+
+
+def horizontal_valid_sample(image, hole_mask, u, v) -> dict:
+    """Sample an image at (u,v), replacing hole pixels with the same-row plate.
+
+    This is the P2 fallback used when no inpainted/generated plate is wired:
+    the pre-cut render still contains the old part, so its pixels under the
+    region alpha are replaced by the nearest valid pixel on the same scanline
+    (same idea as the validated prototype).
+    """
+    img = _as_hwc(image)
+    m = np.asarray(hole_mask).astype(bool)
+    h, w = m.shape
+    uu = np.clip(np.rint(np.asarray(u, np.float64)), 0, w - 1).astype(np.int64)
+    vv = np.clip(np.rint(np.asarray(v, np.float64)), 0, h - 1).astype(np.int64)
+    out = np.zeros((uu.size, 3), np.float32)
+    moved = 0
+    for r in np.unique(vv):
+        q = np.flatnonzero(vv == r)
+        cols = np.flatnonzero(~m[r])
+        row = int(r)
+        if cols.size == 0:
+            valid_rows = np.flatnonzero((~m).any(1))
+            row = int(valid_rows[int(np.argmin(np.abs(valid_rows - r)))])
+            cols = np.flatnonzero(~m[row])
+        pos = np.searchsorted(cols, uu[q])
+        left = cols[np.clip(pos - 1, 0, len(cols) - 1)]
+        right = cols[np.clip(pos, 0, len(cols) - 1)]
+        pick = np.where(np.abs(left - uu[q]) <= np.abs(right - uu[q]), left, right)
+        if row == r:
+            moved += int(m[r, uu[q]].sum())
+        out[q] = img[row, pick]
+    return {"rgb": out, "mode": "render_horizontal_nearest",
+            "moved_fraction": float(moved / max(uu.size, 1))}
+
+
+def inpaint_plate(image, hole_mask, radius: int = 5) -> dict:
+    """Screen-space inpaint of a plate.
+
+    Uses OpenCV Telea when available (the spec's first choice), else the
+    same-row nearest-valid fill. Returns the full filled image plus the mode
+    and hole statistics.
+    """
+    img = _as_hwc(image)
+    m = np.asarray(hole_mask).astype(bool)
+    hole_px = int(m.sum())
+    if hole_px == 0:
+        return {"image": img, "mode": "none", "hole_px": 0,
+                "moved_fraction": 0.0, "max_shift_px": 0.0}
+    try:
+        import cv2
+        u8 = (np.clip(img, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        filled = cv2.inpaint(u8, (m.astype(np.uint8) * 255), float(radius),
+                             cv2.INPAINT_TELEA)
+        return {"image": filled.astype(np.float32) / 255.0, "mode": "cv2_telea",
+                "hole_px": hole_px, "radius_px": int(radius),
+                "moved_fraction": 1.0, "max_shift_px": 0.0}
+    except Exception:
+        filled, moved, max_shift, fallback_rows = _row_nearest_plate(img, m)
+        return {"image": filled, "mode": "horizontal_row_fill", "hole_px": hole_px,
+                "moved_fraction": float(moved), "max_shift_px": float(max_shift),
+                "fallback_rows": int(fallback_rows)}
+
