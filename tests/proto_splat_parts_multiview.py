@@ -32,18 +32,20 @@ import splat_region_core as C  # noqa: E402
 
 CHEST = os.path.join(COMFY, "output", "3d", "ComfyUI_TripoSplat_00001_.ply")
 SAM_CKPT = os.path.join(COMFY, "models", "sams", "sam_vit_b_01ec64.pth")
-OUT = os.path.join(COMFY, "output", "splat_parts", "multiview")
+OUT = os.path.join(COMFY, "output", "splat_parts",
+                   "multiview" + ("_" + os.environ["RUN"] if os.environ.get("RUN") else ""))
 W = H = 768
 FOV = 45.0
 ELEV = 10.0
 DIST_SCALE = 1.15
 DEPTH_TOL = 0.0025
 MIN_AREA_PX = 500
-POINTS_PER_SIDE = 24
-MAX_PER_VIEW = 10
+POINTS_PER_SIDE = int(os.environ.get("POINTS_PER_SIDE", "24"))
+MAX_PER_VIEW = int(os.environ.get("MAX_PER_VIEW", "10"))
 NMS_IOU = 0.55
 MERGE_IOU = float(os.environ.get("MERGE_IOU", "0.45"))
 MIN_PART_PTS = int(os.environ.get("MIN_PART_PTS", "800"))
+GROW_PX = int(os.environ.get("GROW_PX", "48"))
 VIEWS = (0, 60, 120, 180, 240, 300)
 C0 = 0.28209479177387814
 BG = (0.12, 0.12, 0.13)
@@ -80,9 +82,42 @@ def camera(yaw_deg, center, radius):
 
 
 def render(pos, scl, rot, op, sh, cam, w=W, h=H, bg=BG):
+    return render_a(pos, scl, rot, op, sh, cam, w, h, bg)[0]
+
+
+def render_a(pos, scl, rot, op, sh, cam, w=W, h=H, bg=BG):
     rgb = (sh[:, 0, :] * C0 + 0.5).clamp(0, 1)
     return _render_gaussian(pos, rgb, op[:, None] if op.dim() == 1 else op,
-                            scl, rot, w, h, 1.0, bg, cam, sharpen=2.0)[0]
+                            scl, rot, w, h, 1.0, bg, cam, sharpen=2.0)
+
+
+def expand_masks(kept, alpha_np, grow_px, w=W, h=H):
+    """Grow SAM masks into unlabeled silhouette pixels (never shrink/overwrite).
+
+    SAM leaves plain areas (large wood faces, lid exterior) unproposed. Inside
+    the rendered silhouette those pixels are still visible surface, so assign
+    each to the nearest raw mask - but only within `grow_px`, so a mask cannot
+    jump across the whole object. Overlapping SAM masks stay overlapping; this
+    only adds pixels that no mask covered.
+    """
+    from scipy.ndimage import distance_transform_edt
+    masks = [m["segmentation"] for m in kept]
+    if not masks:
+        return [], 0
+    covered = np.zeros((h, w), bool)
+    for m in masks:
+        covered |= m
+    if grow_px <= 0:
+        return masks, 0
+    lid = np.zeros((h, w), np.int32)
+    for i, m in enumerate(masks):
+        lid[m & (lid == 0)] = i + 1          # overlapping pixels: larger mask wins
+    need = (alpha_np > 0.5) & ~covered
+    dist, idx = distance_transform_edt(~covered, return_indices=True)
+    src = lid[tuple(idx)]
+    take = need & (dist <= grow_px) & (src > 0)
+    out = [m | (take & (src == i + 1)) for i, m in enumerate(masks)]
+    return out, int(take.sum())
 
 
 def lift(pos, cam, mask, diag, w=W, h=H):
@@ -124,6 +159,36 @@ class UF:
             self.p[rb] = ra
 
 
+def components(ids, pts_np, min_pts, k=8, mult=3.0):
+    """Split a gaussian subset into 3D-connected patches (kNN graph)."""
+    if len(ids) < min_pts:
+        return []
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    pts = pts_np[ids]
+    k = min(k, len(pts))
+    tree = cKDTree(pts)
+    d, j = tree.query(pts, k=k)
+    if k > 1:
+        thr = mult * float(np.median(d[:, 1]))
+        rows = np.repeat(np.arange(len(ids)), k - 1)
+        cols = j[:, 1:].ravel()
+        ok = d[:, 1:].ravel() <= thr
+        g = coo_matrix((np.ones(int(ok.sum()), np.int8), (rows[ok], cols[ok])),
+                       shape=(len(ids), len(ids)))
+        _, lab = connected_components(g, directed=False)
+    else:
+        lab = np.zeros(len(ids), np.int64)
+    out = []
+    for c in np.unique(lab):
+        sel = ids[lab == c]
+        if len(sel) >= min_pts:
+            out.append(sel)
+    out.sort(key=len)
+    return out
+
+
 def main():
     t0 = time.time()
     pos, scl, rot, op, sh = load(CHEST)
@@ -152,48 +217,52 @@ def main():
         ys, xs = np.nonzero(m)
         return [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
 
-    views, proposals = [], []
+    views, proposals, whole_props = [], [], []
     for az in VIEWS:
         t = time.time()
         cam = camera(az, center, radius)
-        img = render(pos, scl, rot, op, sh, cam)
+        img, alpha = render_a(pos, scl, rot, op, sh, cam)
         u8 = (img.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
         Image.fromarray(u8).save(os.path.join(OUT, f"view_{az:03d}.png"))
         cache = os.path.join(mask_dir, f"masks_{az:03d}.npy")
         if reuse and os.path.exists(cache):
-            kept = [{"segmentation": m > 0.5, "area": int((m > 0.5).sum()),
-                     "bbox": bbox_of(m > 0.5), "predicted_iou": 0.0}
-                    for m in np.load(cache)]
+            raw = [m > 0.5 for m in np.load(cache)]
         else:
             masks = gen.generate(u8)
             masks = [m for m in masks
                      if int(m["area"]) >= MIN_AREA_PX and int(m["area"]) < 0.6 * W * H]
             masks.sort(key=lambda m: m["area"], reverse=True)
-            kept = []
+            raw = []
             for m in masks:
-                if any(iou(m["segmentation"], k["segmentation"]) > NMS_IOU for k in kept):
+                if any(iou(m["segmentation"], k) > NMS_IOU for k in raw):
                     continue
-                kept.append(m)
-                if len(kept) >= MAX_PER_VIEW:
+                raw.append(m["segmentation"])
+                if len(raw) >= MAX_PER_VIEW:
                     break
-            np.save(cache, np.stack([m["segmentation"] for m in kept], 0).astype(np.float32))
+            np.save(cache, np.stack(raw, 0).astype(np.float32))
+        grown, added = expand_masks(
+            [{"segmentation": m} for m in raw], alpha.cpu().numpy(), GROW_PX)
+        kept = [{"segmentation": m, "area": int(m.sum()), "bbox": bbox_of(m),
+                 "predicted_iou": 0.0} for m in grown]
         for mi, m in enumerate(kept):
             ids = lift(pos, cam, m["segmentation"], diag)
             if len(ids) < 32:
                 continue
-            if len(ids) > 0.30 * n:
-                log(f"  skip whole-object proposal view {az} mask {mi} "
-                    f"({len(ids):,} gaussians)")
-                continue
-            proposals.append({
+            prop = {
                 "view": az, "mask": mi, "ids": ids, "area": int(m["area"]),
                 "bbox": [int(v) for v in m["bbox"]], "cam": cam,
                 "iou": float(m["predicted_iou"]),
-            })
-        views.append({"az": az, "found": len(kept), "kept": len(kept),
-                      "lifted": sum(1 for p in proposals if p["view"] == az)})
-        log(f"view {az:3d}: {len(kept)} masks, "
-            f"{sum(1 for p in proposals if p['view'] == az)} lifted, {time.time() - t:.1f}s")
+            }
+            if len(ids) > 0.30 * n:
+                whole_props.append(prop)
+            else:
+                proposals.append(prop)
+        views.append({"az": az, "kept": len(kept), "added_px": added,
+                      "lifted": sum(1 for p in proposals if p["view"] == az),
+                      "whole": sum(1 for p in whole_props if p["view"] == az)})
+        log(f"view {az:3d}: {len(kept)} masks (+{added} px), "
+            f"{sum(1 for p in proposals if p['view'] == az)} lifted, "
+            f"{len(whole_props)} whole, {time.time() - t:.1f}s")
 
     # ---- fuse proposals that cover the same surface
     p = len(proposals)
@@ -241,39 +310,78 @@ def main():
     clusters.sort(key=lambda c: len(c["ids"]))
     log(f"fused {p} proposals into {len(clusters)} clusters ({merged} merges)")
 
-    # ---- smallest-first partition
+    # ---- phase 1: smallest-first over fused mask clusters
     labels = np.full(n, -1, np.int64)
+    source = np.zeros(n, np.uint8)          # 1 mask, 2 silhouette, 3 nearest
     assigned = np.zeros(n, bool)
-    order = []
-    for ci, c in enumerate(clusters):
+    parts = []                              # dense part index -> spec
+    for c in clusters:
         take = np.setdiff1d(c["ids"], np.flatnonzero(assigned))
         if len(take) < MIN_PART_PTS:
             continue
-        labels[take] = ci
+        labels[take] = len(parts)
+        source[take] = 1
         assigned[take] = True
-        order.append(ci)
-    base = np.flatnonzero(labels == -1)
+        src = proposals[c["best"]]
+        parts.append({"ids": take, "view": src["view"], "cam": src["cam"],
+                      "area": c["area"], "bbox": c["bbox"], "views": c["views"],
+                      "mask_index": src["mask"], "kind": "mask"})
+    log(f"phase 1: {len(parts)} mask parts, labeled {100.0 * assigned.sum() / n:.1f}%")
+
+    # ---- phase 2: whole-object masks, remainder only, split into 3D patches
+    whole_props.sort(key=lambda w: len(w["ids"]))
+    pos_np = pos.detach().cpu().numpy()
+    n_sil = 0
+    for w in whole_props:
+        take = np.setdiff1d(w["ids"], np.flatnonzero(assigned))
+        for patch in components(take, pos_np, MIN_PART_PTS):
+            patch = np.setdiff1d(patch, np.flatnonzero(assigned))
+            if len(patch) < MIN_PART_PTS:
+                continue
+            labels[patch] = len(parts)
+            source[patch] = 2
+            assigned[patch] = True
+            n_sil += 1
+            parts.append({"ids": patch, "view": w["view"], "cam": w["cam"],
+                          "area": w["area"], "bbox": w["bbox"], "views": [w["view"]],
+                          "mask_index": w["mask"], "kind": "silhouette"})
+    log(f"phase 2: {n_sil} visible-surface patches, "
+        f"{int((source == 2).sum()):,} gaussians, "
+        f"{100.0 * assigned.sum() / n:.1f}% total")
+
+    # ---- phase 3: anything never seen inherits its nearest labeled part
+    rest = np.flatnonzero(labels < 0)
+    if len(rest):
+        from scipy.spatial import cKDTree
+        lab = np.flatnonzero(labels >= 0)
+        tree = cKDTree(pos[lab].detach().cpu().numpy())
+        _, j = tree.query(pos[rest].detach().cpu().numpy(), k=1)
+        labels[rest] = labels[lab[j]]
+        source[rest] = 3
+        assigned[rest] = True
+    base = np.flatnonzero(labels < 0)
     labeled = int(assigned.sum())
-    log(f"partition: {len(order)} parts, base {len(base):,} "
-        f"({100.0 * len(base) / n:.1f}%), labeled {labeled:,} "
-        f"({100.0 * labeled / n:.1f}%)")
+    prov = {"mask": int((source == 1).sum()), "silhouette": int((source == 2).sum()),
+            "nearest": int((source == 3).sum())}
+    log(f"coverage: {100.0 * labeled / n:.2f}% = "
+        f"mask {100.0 * prov['mask'] / n:.1f}% + "
+        f"silhouette {100.0 * prov['silhouette'] / n:.1f}% + "
+        f"nearest {100.0 * prov['nearest'] / n:.1f}%")
 
     # ---- part PLYs + atlas
-    cols = palette(max(len(order), 1))
+    cols = palette(max(len(parts), 1))
     font13 = font(13)
     thumbs, paths, part_rows = [], [], []
-    for out_i, ci in enumerate(order):
-        c = clusters[ci]
-        ids = np.flatnonzero(labels == ci)
+    for out_i, spec in enumerate(parts):
+        ids = np.flatnonzero(labels == out_i)
         part = [a[ids] for a in (pos, scl, rot, op, sh)]
         path = os.path.join(OUT, f"part_{out_i:02d}.ply")
         with open(path, "wb") as fh:
             fh.write(_gaussian_ply_bytes(*[a.detach().cpu() for a in part]))
         paths.append(path)
-        src = proposals[c["best"]]
-        img = render(*part, src["cam"])
+        img = render(*part, spec["cam"])
         im = Image.fromarray((img.clamp(0, 1).cpu().numpy() * 255).astype("uint8"))
-        proj = C.project_points(part[0], src["cam"], W, H, dev)
+        proj = C.project_points(part[0], spec["cam"], W, H, dev)
         uu = proj["u"].cpu().numpy()
         vv = proj["v"].cpu().numpy()
         x0, x1 = int(max(0, uu.min() - 18)), int(min(W, uu.max() + 18))
@@ -282,17 +390,20 @@ def main():
         cell = Image.new("RGB", (280, 310), (16, 17, 20))
         cell.paste(im, (0, 30))
         ImageDraw.Draw(cell).text(
-            (6, 8), f"{out_i}: {len(ids):,}  v{','.join(str(v) for v in c['views'])}",
+            (6, 8), f"{out_i}: {len(ids):,}  v{','.join(str(v) for v in spec['views'])}"
+                    f"  {spec['kind'][:4]}",
             fill=(230, 230, 230), font=font13)
         thumbs.append(cell)
         part_rows.append({"part": f"part_{out_i:02d}", "count": int(len(ids)),
-                          "views": c["views"], "source_view": src["view"],
-                          "mask_index": src["mask"], "mask_px": c["area"],
-                          "path": path})
-    with open(os.path.join(OUT, "base.ply"), "wb") as fh:
-        fh.write(_gaussian_ply_bytes(pos[base].detach().cpu(), scl[base].detach().cpu(),
-                                     rot[base].detach().cpu(), op[base].detach().cpu(),
-                                     sh[base].detach().cpu()))
+                          "kind": spec["kind"],
+                          "views": spec["views"], "source_view": spec["view"],
+                          "mask_index": spec["mask_index"],
+                          "mask_px": spec["area"], "path": path})
+    if len(base):
+        with open(os.path.join(OUT, "base.ply"), "wb") as fh:
+            fh.write(_gaussian_ply_bytes(pos[base].detach().cpu(), scl[base].detach().cpu(),
+                                         rot[base].detach().cpu(), op[base].detach().cpu(),
+                                         sh[base].detach().cpu()))
 
     cols_n = 4
     rows = (len(thumbs) + cols_n - 1) // cols_n
@@ -304,12 +415,9 @@ def main():
     # ---- color map from three views + composite PSNR vs the front render
     def color_map(cam, name):
         sh2 = sh.clone()
-        for out_i, ci in enumerate(order):
-            ids = torch.tensor(np.flatnonzero(labels == ci), device=dev)
+        for out_i in range(len(parts)):
+            ids = torch.tensor(np.flatnonzero(labels == out_i), device=dev)
             sh2[ids, 0, :] = (torch.tensor(cols[out_i], device=dev, dtype=torch.float32) - 0.5) / C0
-        if len(base):
-            sh2[torch.tensor(base, device=dev), 0, :] = (
-                torch.tensor([0.32, 0.32, 0.34], device=dev) - 0.5) / C0
         img = render(pos, scl, rot, op, sh2, cam)
         Image.fromarray((img.clamp(0, 1).cpu().numpy() * 255).astype("uint8")).save(
             os.path.join(OUT, name))
@@ -319,18 +427,14 @@ def main():
     color_map(camera(180, center, radius), "color_180.png")
 
     sh2 = sh.clone()
-    for out_i, ci in enumerate(order):
-        ids = torch.tensor(np.flatnonzero(labels == ci), device=dev)
+    for out_i in range(len(parts)):
+        ids = torch.tensor(np.flatnonzero(labels == out_i), device=dev)
         sh2[ids, 0, :] = (torch.tensor(cols[out_i], device=dev, dtype=torch.float32) - 0.5) / C0
-    if len(base):
-        sh2[torch.tensor(base, device=dev), 0, :] = (
-            torch.tensor([0.32, 0.32, 0.34], device=dev) - 0.5) / C0
     color_img = render(pos, scl, rot, op, sh2, front)
     Image.fromarray((color_img.clamp(0, 1).cpu().numpy() * 255).astype("uint8")).save(
         os.path.join(OUT, "color_front.png"))
 
-    idx = torch.tensor(np.concatenate(
-        [np.flatnonzero(labels == ci) for ci in order] + [base]), device=dev)
+    idx = torch.tensor(np.flatnonzero(labels >= 0), device=dev)
     comp = [a[idx] for a in (pos, scl, rot, op, sh)]
     comp_img = render(*comp, front)
     full_img = render(pos, scl, rot, op, sh, front)
@@ -348,18 +452,21 @@ def main():
     sheet.save(os.path.join(OUT, "views.png"))
 
     payload = {
-        "asset": CHEST, "gaussians": int(n), "parts": len(order),
+        "asset": CHEST, "gaussians": int(n), "parts": len(parts),
         "base": int(len(base)), "base_fraction": round(len(base) / n, 4),
         "labeled_fraction": round(labeled / n, 4),
-        "proposals": p, "clusters": len(clusters), "merges": merged,
+        "provenance": {k: v for k, v in prov.items()},
+        "provenance_fraction": {k: round(v / n, 4) for k, v in prov.items()},
+        "proposals": p, "whole_proposals": len(whole_props),
+        "clusters": len(clusters), "merges": merged,
         "psnr": round(psnr, 2), "views": views,
-        "merge_iou": MERGE_IOU, "min_part_pts": MIN_PART_PTS,
+        "merge_iou": MERGE_IOU, "min_part_pts": MIN_PART_PTS, "grow_px": GROW_PX,
         "part_rows": part_rows,
         "seconds": round(time.time() - t0, 1),
     }
     with open(os.path.join(OUT, "report.json"), "w") as fh:
         json.dump(payload, fh, indent=2)
-    log(f"done: {len(order)} parts, base {len(base):,}, PSNR {psnr:.2f} dB, "
+    log(f"done: {len(parts)} parts, base {len(base):,}, PSNR {psnr:.2f} dB, "
         f"{time.time() - t0:.1f}s -> {OUT}")
 
 

@@ -18,7 +18,7 @@ from PIL import Image
 BASE = "http://127.0.0.1:8188"
 COMFY = r"D:\ComfyUIPortable\ComfyUI"
 CHEST = os.path.join(COMFY, "output", "3d", "ComfyUI_TripoSplat_00001_.ply")
-MV = os.path.join(COMFY, "output", "splat_parts", "multiview")
+MV = os.path.join(COMFY, "output", "splat_parts", "multiview_v4")
 PART = "part_20"
 
 

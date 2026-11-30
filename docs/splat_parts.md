@@ -12,7 +12,7 @@ boards + iron straps + brass corners + rivets + rim + latch + hinges. If every
 part is its own Gaussian layer, each part can be rendered, inspected, edited,
 regenerated, or replaced independently, then recomposed and compared.
 
-## v3: Multi-view SAM (surface atlas, working, 2026-11-30)
+## v3: Multi-view SAM, 100% coverage (working, 2026-11-30)
 
 The front-view split only labels what one camera sees: 11 parts covering 28.8%
 of the gaussians, with the other 71.2% in the base layer. Orbit renders show a
@@ -24,66 +24,102 @@ Approach:
 
 ```text
 6 orbit views (az 0,60,120,180,240,300; elev 10, fov 45, d = 1.15 * bbox diag)
-  -> SAM automatic masks per view (24 points/side, <= 10 masks after NMS)
+  -> SAM automatic masks per view (32 points/side, <= 16 masks after NMS)
   -> lift each mask to 3D on that view's front depth surface
-  -> drop proposals above 30% of all gaussians (whole-object masks)
   -> fuse proposals with 3D IoU >= 0.2 (size-capped union-find)
-  -> smallest-cluster-first partition, min 800 gaussians per part
+  -> phase 1: smallest-cluster-first partition, min 800 gaussians
+  -> phase 2: whole-object masks, remainder only, split into 3D connected patches
+  -> phase 3: anything never seen inherits its nearest labeled gaussian
 ```
 
 ![Six orbit views](splat_parts_multiview_views.png)
 
-![Multi-view part atlas (32 parts)](splat_parts_multiview_atlas.png)
+![Multi-view part atlas, parts 0-31 (63 parts total)](splat_parts_multiview_atlas_a.png)
 
-![Color map from the back](splat_parts_multiview_color.png)
+![Multi-view part atlas, parts 32-62](splat_parts_multiview_atlas_b.png)
 
-### Numbers
+![Color map, front](splat_parts_multiview_color.png)
 
-| Measurement | Front-only (v2 node) | Multi-view (v3) |
-|---|---:|---:|
-| Proposals | 12 masks | 55 (of 60) |
-| Parts | 11 | 32 |
-| Labeled gaussians | 75,455 (28.8%) | **169,967 (64.8%)** |
-| Base layer | 186,721 (71.2%) | **92,209 (35.2%)** |
-| Recomposite PSNR | 84.97 dB | **95.82 dB** |
-| Runtime | 1.4 s (masks ready) | 19 s cold, 6.5 s with cached masks |
+![Color map, back](splat_parts_multiview_color_back.png)
 
-The composite contains every gaussian exactly once in both cases, so both are
-effectively lossless (MSE ~1e-9). The 84.97 / 95.82 dB difference is rasterizer
-tie-breaking from a different row order, not coverage.
+### Coverage
+
+| Measurement | Front-only (v2) | 6-view masks | 6-view + completion |
+|---|---:|---:|---:|
+| Masks per view | 12 (1 view) | 16 | 16 |
+| Proposals / clusters | 12 | 91 / 53 | 91 / 53 |
+| Parts | 11 | 53 | **63** |
+| Labeled gaussians | 28.8% | 81.9% | **100%** |
+| Base layer | 71.2% | 18.1% | **0%** |
+| Evidence | 100% masks | 100% masks | 81.9% masks + 9.2% patches + 8.9% nearest |
+| Recomposite PSNR | 84.97 dB | 95.82 dB | 120.00 dB |
+| Runtime | 1.4 s | 27 s cold | 27.5 s cold, 6.6 s warm |
+
+The final 18% is closed in two steps:
+
+1. **Whole-object remainders (9.2%).** SAM's largest mask in each view covers
+   the whole silhouette; after subtracting every real part, what remains is
+   *visible surface no part claimed* (plain lid exterior, big wood faces). Split
+   that remainder into 3D connected patches and keep patches >= 800 gaussians.
+   Ten such patches appear in the atlas as `silo` parts.
+2. **Nearest-label inheritance (8.9%).** Whatever no view saw - inner faces,
+   undersides, occluded pockets - takes the label of the nearest labeled
+   gaussian. This is a completion heuristic, not evidence; the provenance split
+   above keeps it honest.
+
+"100% labeled" is not "100% seen": 81.9% is direct SAM evidence, 9.2% is
+visible-but-unproposed surface, 8.9% is inherited. All three are reported in
+`report.json` as `provenance_fraction`.
+
+### What was tried for the last gap
+
+- **2D Voronoi expansion of the masks** inside the silhouette (grow 48 px,
+  nearest-mask fill). It raised direct coverage, but overlapping masks from
+  different views then fought over the same gaussians, and every 2D boundary
+  became per-gaussian speckle. Dropped: the 3D nearest pass gives cleaner
+  boundaries and the same 100%.
+- **Whole-object masks as parts without splitting.** One view's remainder was
+  26.6k gaussians (a catch-all shell). Splitting it into connected patches cut
+  the largest visible-surface part to a coherent region and removed the junk
+  ones.
+- **No whole-object caps.** Allowing the whole-object mask to merge like any
+  other proposal creates a transitive 145k "whole chest" blob. Capping
+  proposals and merged clusters at 30% of the gaussians prevents it.
 
 ### Merge threshold is the tuning knob
 
+Measured with 10 masks/view and no completion:
+
 | 3D IoU | Clusters | Parts | Base | Note |
 |---:|---:|---:|---:|---|
-| 0.45, no caps | 51 | 50 | 2.2% | over-segmented; 9 merges |
-| 0.20 + caps | 32 | 32 | 35.2% | sane pieces; 23 merges |
+| 0.45 | 51 | 50 | 2.2% | over-segmented; 9 merges |
+| 0.20 | 32 | 32 | 35.2% | sane pieces; 23 merges |
 | 0.20, no caps | 29 | 29 | 2.2% | one 145k "whole chest" catch-all |
 
-Without dropping whole-object proposals, the largest SAM mask in each view
-merges transitively with every panel it overlaps, producing a catch-all that
-swallows 55% of the object. Capping proposals and clusters at 30% of the
-gaussians removes it.
+Adjacent views of the same part only overlap ~0.3 in 3D (median max partner
+IoU; p90 0.63), because a lift keeps a different subset at grazing angles. A
+strict threshold duplicates parts; a loose one chains them into blobs.
 
 ### Findings
 
-- **Multi-view turns the base into parts.** The back panels, back straps, hinge
+- **Multi-view turns the base into parts.** Back panels, back straps, hinge
   plates, lid exterior and rim halves all become their own pieces.
 - **These are surface patches, not solids.** The lid rim's front and back faces
-  come out as two parts (28 and 31 in the atlas) because a lift only sees one
-  surface per view. A physical part needs a thickness merge or a 3D-native
-  grouping; otherwise replacing one face leaves the other.
-- **Adjacent views of the same part only overlap ~0.3 in 3D.** At 60° the lift
-  keeps a different subset of gaussians (occlusion and grazing angles), so the
-  merge threshold has to be loose. A stricter threshold duplicates parts; a
-  looser one chains them into blobs.
-- **Fusion is cheap.** The whole 6-view split is 6.5 s once masks exist; SAM is
-  the only slow stage (~2.5 s/view).
+  are separate parts; a lift only sees one surface per view. A physical part
+  needs a thickness merge or a 3D-native grouping.
+- **More masks beat clever filling.** Going from 10 to 16 masks/view raised
+  direct coverage from 64.8% to 81.9% and made every completion heuristic
+  smaller. SAM candidates per view were 20-40, so the cap was the limit.
+- **Fusion is cheap.** The 6-view split is 6.6 s once masks exist; SAM is the
+  only slow stage (~3.8 s/view at 32 points/side).
 
 Script: `tests/proto_splat_parts_multiview.py` (env: `REUSE_MASKS=1`,
-`MERGE_IOU`, `MIN_PART_PTS`). Outputs: `output/splat_parts/multiview/`
-(`atlas.png`, `color_*.png`, `views.png`, `base.ply`, `part_XX.ply`,
-`report.json`, `masks/*.npy`).
+`MERGE_IOU`, `MIN_PART_PTS`, `GROW_PX`, `MAX_PER_VIEW`, `POINTS_PER_SIDE`,
+`RUN`). Outputs: `output/splat_parts/multiview/` (`atlas.png`, `color_*.png`,
+`views.png`, `part_XX.ply`, `report.json`, `masks/*.npy`).
+
+The shipped v2 node is still single-view and keeps its base layer; this
+pipeline stays a prototype until a node wraps SAM plus the six renders.
 
 ## v4: Per-part recreation (Flux 2 + TripoSplat, working, 2026-11-30)
 
@@ -104,6 +140,10 @@ chest + SAM mask for one part
 ```
 
 ### Result: flat rim band (part_23)
+
+Part IDs below are the phase-1 mask parts of the `multiview_v4` run (the
+32-piece pre-completion build). Completion only appends parts, so `part_20`
+and `part_23` keep their identity.
 
 | Measurement | Value |
 |---|---:|
