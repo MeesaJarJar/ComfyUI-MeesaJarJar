@@ -476,9 +476,12 @@ class JarJarSplatHoleBackfill(IO.ComfyNode):
                                        "hole, or any image covering it. Empty = screen-space fallback."),
                 IO.Mask.Input("mask", optional=True,
                               tooltip="Full-assembly mask (defaults to the region alpha)."),
-                IO.Float.Input("density", default=1.0, min=0.5, max=3.0, step=0.05,
-                               tooltip="Grid spacing relative to the median collar radius "
-                                       "(higher = denser graft)."),
+                IO.Float.Input("density", default=1.0, min=0.5, max=4.0, step=0.05,
+                               tooltip="Grid density multiplier; higher = finer graft. "
+                                       "Spacing = graft_scale * collar_radius / density."),
+                IO.Float.Input("graft_scale", default=0.6, min=0.2, max=1.5, step=0.05,
+                               tooltip="Graft gaussian size relative to the collar. "
+                                       "Smaller = sharper texture, denser grid."),
                 IO.Int.Input("layers", default=2, min=1, max=4, step=1,
                              tooltip="Offset copies behind the surface (0.002..0.01 x bbox diagonal)."),
                 IO.Float.Input("feather", default=0.01, min=0.0, max=0.1, step=0.001,
@@ -494,7 +497,7 @@ class JarJarSplatHoleBackfill(IO.ComfyNode):
     @classmethod
     def execute(cls, remainder, region, camera_info, width=1024, height=1024,
                 image=None, mask=None, density=1.0, layers=2,
-                feather=0.01) -> IO.NodeOutput:
+                feather=0.01, graft_scale=0.6) -> IO.NodeOutput:
         t_all = time.perf_counter()
         _require_b1(remainder, "JarJarSplatHoleBackfill remainder")
         _require_b1(region, "JarJarSplatHoleBackfill region")
@@ -532,7 +535,8 @@ class JarJarSplatHoleBackfill(IO.ComfyNode):
             mscl.detach().cpu().numpy()[FR["collar_index"]], axis=1))) \
             if FR["collar_index"].size else float(FR["med_sigma"])
         collar_sigma = max(collar_sigma, 1e-6)
-        spacing_in = max(float(density), 0.01) * collar_sigma
+        spacing_in = (max(float(graft_scale), 0.01) * collar_sigma
+                      / max(float(density), 0.01))
         grow = max(float(FR["gap"]), 0.0) + 0.5 * collar_sigma
         grid = uv_convex_grid(np.stack([ru, rv], 1), spacing_in, grow=grow,
                               max_points=max(2, 200000 // layers))
@@ -563,7 +567,7 @@ class JarJarSplatHoleBackfill(IO.ComfyNode):
         depths = np.linspace(0.002, 0.01, layers) * diagonal
         layer_weight = np.array([1.0] + [0.65] * (layers - 1), np.float64)
         base = center[None] + gu[:, None] * tangent[None] + gv[:, None] * up[None]
-        g_scale = mscl.to(dev)[cidx]
+        g_scale = mscl.to(dev)[cidx] * float(graft_scale)
         g_rot = mrot.to(dev)[cidx]
         g_sh_base = msh.to(dev)[cidx]
         pos_parts, op_parts = [], []
@@ -660,6 +664,7 @@ class JarJarSplatHoleBackfill(IO.ComfyNode):
                 "spacing_requested": float(spacing_in),
                 "spacing_used": float(grid["spacing"]),
                 "density": float(density),
+                "graft_scale": float(graft_scale),
                 "grow": float(grid["grow"]),
                 "hull_area": float(grid["hull_area"]),
                 "used_convex_hull": bool(grid["used_hull"]),
@@ -1143,6 +1148,10 @@ class JarJarSplatSelectRegion(IO.ComfyNode):
                 IO.Float.Input("grow_radius", default=0.02, min=0.0, max=0.25, step=0.001,
                                tooltip="Growth distance from the painted seeds, as a fraction of the asset "
                                        "bbox diagonal. Growth follows connected neighbours inside that ball."),
+                IO.Float.Input("protrusion", default=0.0, min=0.0, max=0.1, step=0.001,
+                               tooltip="Keep only splats closer than the local surface by this fraction of the "
+                                       "bbox diagonal. 0 disables. 0.005-0.02 peels a proud part (handle, plate) "
+                                       "off its backing so the wood is not cut."),
                 IO.Int.Input("grow_px", default=2, min=0, max=32, step=1,
                              tooltip="Dilate the painted mask by this many pixels before ID lookup."),
                 IO.Float.Input("color_affinity", default=0.35, min=0.0, max=1.0, step=0.01,
@@ -1163,7 +1172,7 @@ class JarJarSplatSelectRegion(IO.ComfyNode):
     @classmethod
     def execute(cls, splat, camera_info, mask, width=1024, height=1024, grow_radius=0.02,
                 grow_px=2, color_affinity=0.35, max_count=40000,
-                include_hidden=False) -> IO.NodeOutput:
+                include_hidden=False, protrusion=0.0) -> IO.NodeOutput:
         t_all = time.perf_counter()
         b = int(splat.positions.shape[0])
         if b != 1:
@@ -1197,6 +1206,21 @@ class JarJarSplatSelectRegion(IO.ComfyNode):
             raise ValueError(
                 "No visible gaussian centres fall under the mask. Check width/height match the "
                 "Select View render, or enable include_hidden for back-face splats.")
+        peel_stats = {"enabled": False}
+        if float(protrusion) > 0.0:
+            zs = bufs["proj"]["z"].to(dev)[torch.as_tensor(seeds, device=dev)]
+            surface_z = torch.quantile(zs.float(), 0.75)
+            keep = (zs < (surface_z - float(protrusion) * diagonal)).detach().cpu().numpy()
+            peel_stats = {
+                "enabled": True,
+                "surface_z": float(surface_z),
+                "keep": int(keep.sum()),
+                "dropped": int((~keep).sum()),
+            }
+            if int(keep.sum()) >= 16:
+                seeds = seeds[keep]
+            else:
+                peel_stats["fallback"] = True
         log.info("Splat Select Region: %d mask px -> %d visible seeds", seed_stats["mask_px"], seeds.size)
 
         # 5. 3D BFS growth with optional colour gating.
@@ -1268,6 +1292,8 @@ class JarJarSplatSelectRegion(IO.ComfyNode):
                 "grow_radius_world": float(radius_world),
                 "grow_px": int(grow_px),
                 "color_affinity": float(color_affinity),
+                "protrusion": float(protrusion),
+                "peel": peel_stats,
                 "max_count": int(max_count),
                 "include_hidden": bool(include_hidden),
                 "depth_tolerance": float(_DEPTH_TOL_FRAC * diagonal),

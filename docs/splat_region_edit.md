@@ -29,7 +29,9 @@ All edit nodes accept **batch size 1** and preserve SH bands above 0.
 2. `Splat Select View` at the final W x H.
 3. Right-click the image -> **Open in MaskEditor** -> paint the part -> save.
 4. `Splat Select Region` with the same camera/W/H/mask. Check `overlay`; if the
-   selection bleeds, lower `grow_radius` or raise `color_affinity`.
+   selection bleeds, lower `grow_radius` or raise `color_affinity`. For a part
+   mounted on a surface (a handle on wood), set `protrusion = 0.005..0.01`: only
+   splats proud of the local surface are kept, so the backing wood is not cut.
 5. `Splat Cut Region` -> `remainder` (the `region` is the thing you are replacing).
 6. `Splat Region Views` (`splat` = cut remainder, `region` = region):
    - `images` is the remainder plate on `background`; the removed region/hole is
@@ -57,6 +59,29 @@ All edit nodes accept **batch size 1** and preserve SH bands above 0.
 The `splat` outputs are merged as **remainder rows first, then region/children**,
 so the untouched geometry is a leading bit-identical block.
 
+## Why a backfill can look smudged
+
+The graft is a **flat, feathered card**, not a rebuilt surface. If the cut
+removes the wood behind the handle, the graft has to invent plank grain; it
+copies collar-sized gaussians and samples a 2D plate, so the result reads as a
+smooth brown patch. A horizontal clone plate adds streaks, and a hole larger
+than the new backplate leaves that patch exposed.
+
+The fix is to **not cut the wood**:
+
+1. Paint the metal assembly and set `protrusion = 0.005..0.01`. Only gaussians
+   closer than the local surface are kept; the wood stays intact.
+2. Cut a small hole (about the handle footprint) with a small margin.
+3. Generate a part with a **solid backplate** (not an open loop). It covers the
+   hole directly. In the chest demo: 1,481 selected, 673 cut, fit scale 0.208,
+   **silhouette IoU 0.81**, no graft needed.
+4. Use `Splat Hole Backfill` only for the remaining rim, with `density 1.2..2`
+   and `graft_scale 0.5..0.7`. A generative plate still beats a clone.
+
+A handle-mounted-on-wood is the common case: peel the hardware, keep the wood,
+and make the replacement part’s backplate large enough to cover the hardware
+footprint.
+
 ## Replace a part with a generated splat (P2)
 
 1. Run the select/cut flow above on the handle you want to replace.
@@ -65,8 +90,10 @@ so the untouched geometry is a leading bit-identical block.
    the production path; `cv2.inpaint` works for tests but stays dark on iron).
 4. `Splat Hole Backfill` with the cut `remainder`, removed `region`, the same
    `camera_info`/W/H, the plate as `image`, and (optionally) the painted `mask`.
-   - `density` multiplies the median collar spacing (higher = coarser grid;
-     points are clamped to 200k).
+   - `density` is a density multiplier: higher = finer. Spacing is
+     `graft_scale * collar_radius / density`; points are clamped to 200k.
+   - `graft_scale` shrinks the graft gaussians and the grid together
+     (0.5-0.7 is sharper than 1.0).
    - `layers` puts 1-4 copies behind the rim at 0.002..0.01x the bbox diagonal.
    - Opacity is 1 over the region hull and feathers only in the band that
      overlaps the collar, so the hole cannot show through at the rim.
@@ -89,7 +116,8 @@ so the untouched geometry is a leading bit-identical block.
 
 One graph, no manual part handling:
 
-1. Select / cut / backfill the chest hole (P2 flow).
+1. Select / cut the hardware. Set `protrusion = 0.006` on Select Region so the
+   wood behind the handle is **not** cut; the hole is only the handle footprint.
 2. **Flux 2 Klein 4B** text-to-image: 4 steps, cfg 5, 1024x1024, prompt
    describing the isolated part on white.
 3. **BiRefNet** matte -> `TripoSplatPreprocessImage` (1024, erode 2).
@@ -97,15 +125,15 @@ One graph, no manual part handling:
    64,800 gaussians.
 5. `Splat Fit Part` (silhouette, `match_stats=False`) -> `Save Splat`.
 
-The part prompt matters. Ask for a **backplate** as well as the handle:
-"a single wide horizontal antique brass bail handle ... U-shaped loop with two
-round mounting plates ... wider than tall". The backplate is what covers the
-plate-shaped hole left by the old handle.
+The part prompt matters. Ask for a **solid backplate** under the handle:
+"a single antique brass bail handle mounted on a **solid oval backplate, no hole
+in the backplate** ... isolated on pure white, front view". The solid plate
+covers the hardware footprint; an open loop exposes the hole behind it.
 
 <table><tr>
-<td width="50%"><img src="splat_region_p3_part.png" alt="Flux 2 generated backplate bail handle" width="100%"><br>
+<td width="50%"><img src="splat_region_p3_part.png" alt="Flux 2 generated solid-backplate handle" width="100%"><br>
 <em>Flux 2 output, 1024², isolated on white.</em></td>
-<td width="50%"><img src="splat_region_p3_result.png" alt="Fitted handle on the chest" width="100%"><br>
+<td width="50%"><img src="splat_region_p3_result.png" alt="Fitted solid-backplate handle on the chest" width="100%"><br>
 <em>Fitted result, 35° view below.</em></td>
 </tr></table>
 
@@ -115,12 +143,12 @@ Measured on the chest (262,176 points):
 
 | Measurement | Value |
 |---|---:|
-| Chest part of the graph | cached after the first run; ~5 s when re-executed |
+| Select (protrusion 0.006) / cut | 1,481 / 673 |
 | Flux 2 | 4 steps, 1024², ~10-40 s (text-encoder residency dominates) |
 | BiRefNet matte | ~1 s |
 | TripoSplat | 20 steps, 64,800 gaussians, ~34 s |
-| Fit Part | ~0.4 s, silhouette mode |
-| Final splat | 326,061 gaussians |
+| Fit Part | ~0.4 s, silhouette mode, **IoU 0.81** |
+| Final splat | 325,169 gaussians |
 | Part bbox | 0.76 x 1.00 x 1.03 (position-scaled to the hole) |
 | End-to-end wall time, fresh seed | **77.3 s** |
 
@@ -136,11 +164,12 @@ It submits the graph to a running ComfyUI, waits, and prints the saved PLY and
 preview images. The same chain wires in the UI; the only manual step is painting
 the selection mask.
 
-**What worked:** the part frame mapping (image plane y-z, +x front), the
-backplate covering the hole, and silhouette scale anchoring. **What still
-needs work:** single-image part geometry is a relief, not a full 3D handle; the
-backplate can be too flat; the graft plate is cloned from the chest in the demo,
-so a generative plate is still preferable for a production result.
+**What worked:** the part frame mapping (image plane y-z, +x front), surface
+peel so the wood stays, the **solid backplate** covering the hole (IoU 0.81),
+and silhouette scale anchoring. **What still needs work:** single-image part
+geometry is a relief, not a full 3D handle; the backplate can be too flat; an
+open-loop bail still exposes the hole. A generative backfill plate remains the
+right solution when a small gap is unavoidable.
 
 ## Region Views framing
 

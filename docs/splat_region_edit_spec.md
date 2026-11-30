@@ -498,6 +498,39 @@ image-edit model with an explicit removal instruction (Flux 2 edit), or clone a
 clean symmetric region. The node supports an arbitrary image, so this is a
 workflow choice, not a code limitation.
 
+### 2026-11-29 — why the backfill smudged, and the fix
+
+The first site demo removed a large **wood** patch, not just the handle. Three
+compounding causes:
+
+1. The mask + `grow_radius` + `color_affinity=0` selected the handle assembly
+   **and the wood around it**. The cut then had to reconstruct wood.
+2. `Hole Backfill` is a flat, feathered card: it copies collar-sized gaussians
+   and colours them from a 2D plate. It cannot reproduce plank grain or
+   thickness, so the patch reads as a smooth brown smear. A horizontal clone
+   plate adds streaks.
+3. The generated part was an **open-loop bail**, so even a good backfill was
+   visible through the loop.
+
+Fixes implemented:
+
+- `protrusion` on Select Region: keep only seeds closer than the local surface
+  (0.005-0.01 x bbox diagonal). The wood stays; the hole is only the hardware
+  footprint. Demo: 3,049 -> **1,481** selected, 673 cut, wood intact.
+- `density` was inverted (`higher = coarser`); now `spacing = graft_scale *
+  collar_radius / density`, so higher is finer.
+- `graft_scale` shrinks the graft gaussians and grid together; default 0.6.
+- Prompt a **solid backplate**, not an open-loop bail. The solid oval plate
+  covers the footprint: fit scale 0.208, **silhouette IoU 0.81**, no graft
+  needed. Final 325,169 gaussians.
+- `match_stats=False` for replacement; the clamp otherwise fattens a dense
+  TripoSplat part.
+
+Residual: a flat graft still cannot invent wood grain. If a small gap remains,
+use a generative plate or a larger solid backplate; do not rely on the
+heuristic graft for a large hole.
+
+
 ### 2026-11-29 — P3 end-to-end replacement
 
 One headless ComfyUI graph now does:

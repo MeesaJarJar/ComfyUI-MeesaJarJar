@@ -543,11 +543,11 @@ def main():
             cut_rem, region, cam, WIDTH, HEIGHT, torch.from_numpy(plate)[None].to(DEV),
             mask_t, 2.0, 1, FEATHER).args
         bf2x_info = json.loads(bf2x_json)
-        _check(checks, "layers scales the graft count and density scales spacing",
+        _check(checks, "layers scales the graft count and higher density halves spacing",
                bf1_info["counts"]["graft"] == bf1_info["counts"]["grid_uv"]
                and abs(bf2x_info["grid"]["spacing_used"]
-                       / bf1_info["grid"]["spacing_used"] - 2.0) < 0.05
-               and bf2x_info["counts"]["graft"] < bf1_info["counts"]["graft"],
+                       / bf1_info["grid"]["spacing_used"] - 0.5) < 0.02
+               and bf2x_info["counts"]["graft"] > bf1_info["counts"]["graft"],
                layers1_graft=bf1_info["counts"]["graft"],
                layers1_grid=bf1_info["counts"]["grid_uv"],
                density1_spacing=round(bf1_info["grid"]["spacing_used"], 5),
