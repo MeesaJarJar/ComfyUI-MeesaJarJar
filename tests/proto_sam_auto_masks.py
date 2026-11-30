@@ -3,7 +3,9 @@
 Requires: segment_anything + models/sams/sam_vit_b_01ec64.pth.
 Reads:  output/splat_region_proto/front_000.png
 Writes: output/splat_parts/sam_auto/all/mask_i.npy, all_sheet.png, all.json.
-"""import os, json, numpy as np, torch
+"""
+
+import os, json, numpy as np, torch
 from PIL import Image, ImageDraw, ImageFont
 from segment_anything import sam_model_registry, SamAutomaticMaskGenerator
 OUT=r"D:\ComfyUIPortable\ComfyUI\output\splat_parts\sam_auto"; os.makedirs(os.path.join(OUT,"all"),exist_ok=True)

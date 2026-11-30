@@ -4,7 +4,9 @@ Requires the masks from proto_sam_auto_masks.py and the chest splat.
 Reads:  output/splat_parts/sam_auto/all/mask_i.npy
         output/3d/ComfyUI_TripoSplat_00001_.ply
 Writes: output/splat_parts/sam_parts2/{part_atlas,parts_color,composite}.png + result.json.
-"""import sys, os, json, math, numpy as np, torch
+"""
+
+import sys, os, json, math, numpy as np, torch
 sys.path.insert(0, r"D:\ComfyUIPortable\ComfyUI"); sys.path.insert(0, r"D:\repos\ComfyUI-MeesaJarJar\nodes")
 from comfy_extras.nodes_gaussian_splat import _parse_ply_gaussian, _render_gaussian, _lookat_camera_info
 from comfy_api.latest._util.geometry_types import SPLAT
