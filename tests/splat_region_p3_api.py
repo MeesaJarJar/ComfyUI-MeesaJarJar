@@ -6,7 +6,10 @@ Prompt -> Flux 2 part image -> BiRefNet -> TripoSplat -> fit into the chest hole
 Example:
   D:\\ComfyUIPortable\\python_embeded\\python.exe tests\\splat_region_p3_api.py \
       --prompt "a wide horizontal antique brass bail handle with a backplate" \
-      --seed 4242 --out p3_demo
+      --seed 4242
+
+The default mask is created automatically at input/splat_region_api/mask_front.png.
+If the optional backfill plate is missing, the graph uses the node's fallback.
 """
 from __future__ import annotations
 
@@ -17,25 +20,27 @@ import sys
 import time
 
 import requests
+from PIL import Image, ImageDraw
 
 BASE = "http://127.0.0.1:8188"
 CHEST = r"D:\ComfyUIPortable\ComfyUI\output\3d\ComfyUI_TripoSplat_00001_.ply"
 MASK = "splat_region_api/mask_front.png"
 PLATE = "splat_region_api/plate.png"
+INPUT = r"D:\ComfyUIPortable\ComfyUI\input"
 PROMPT = ("a single wide horizontal antique brass bail handle for a treasure chest, "
           "U-shaped loop with two round mounting plates, isolated on pure white background, "
           "product photo, front view, wider than tall, aged metal")
 
 
-def graph(prompt: str, seed: int) -> dict:
-    return {
+def graph(prompt: str, seed: int, mask_name: str, plate_name: str | None) -> dict:
+    g = {
         # chest side
         "1": {"class_type": "JarJarSplatLoadPLY", "inputs": {"file_path": CHEST, "max_points": 0}},
         "2": {"class_type": "JarJarSplatSelectView", "inputs": {
             "splat": ["1", 0], "width": 768, "height": 768, "fov": 45.0,
             "background": "#202020", "azimuth_deg": 0.0, "elevation_deg": 10.0,
             "distance_scale": 1.15}},
-        "3": {"class_type": "LoadImageMask", "inputs": {"image": MASK, "channel": "red"}},
+        "3": {"class_type": "LoadImageMask", "inputs": {"image": mask_name, "channel": "red"}},
         "4": {"class_type": "JarJarSplatSelectRegion", "inputs": {
             "splat": ["1", 0], "camera_info": ["2", 2], "mask": ["3", 0],
             "width": 768, "height": 768, "grow_radius": 0.008, "grow_px": 2,
@@ -45,7 +50,7 @@ def graph(prompt: str, seed: int) -> dict:
         "6": {"class_type": "LoadImage", "inputs": {"image": PLATE}},
         "7": {"class_type": "JarJarSplatHoleBackfill", "inputs": {
             "remainder": ["5", 0], "region": ["4", 0], "camera_info": ["2", 2],
-            "width": 768, "height": 768, "image": ["6", 0], "mask": ["3", 0],
+            "width": 768, "height": 768, "mask": ["3", 0],
             "density": 1.0, "layers": 2, "feather": 0.012}},
         # part generation
         "20": {"class_type": "UNETLoader", "inputs": {
@@ -94,6 +99,26 @@ def graph(prompt: str, seed: int) -> dict:
         "11": {"class_type": "SaveImage", "inputs": {"images": ["27", 0], "filename_prefix": "splat_region_api/p3_part"}},
         "12": {"class_type": "SaveImage", "inputs": {"images": ["4", 2], "filename_prefix": "splat_region_api/p3_overlay"}},
     }
+    if plate_name:
+        g["6"] = {"class_type": "LoadImage", "inputs": {"image": plate_name}}
+        g["7"]["inputs"]["image"] = ["6", 0]
+    return g
+
+
+def _ensure_assets(mask_name: str, plate_name: str) -> str | None:
+    """Create the default mask if absent; return a usable plate name or None."""
+    mask_path = mask_name if os.path.isabs(mask_name) else os.path.join(INPUT, mask_name)
+    if not os.path.isfile(mask_path):
+        os.makedirs(os.path.dirname(mask_path) or ".", exist_ok=True)
+        im = Image.new("L", (768, 768), 0)
+        ImageDraw.Draw(im).ellipse((398, 472, 486, 574), fill=255)
+        im.save(mask_path)
+        print("created mask", mask_path)
+    plate_path = plate_name if os.path.isabs(plate_name) else os.path.join(INPUT, plate_name)
+    if not os.path.isfile(plate_path):
+        print("no plate at", plate_path, "- using backfill fallback")
+        return None
+    return plate_name
 
 
 def main() -> int:
@@ -101,8 +126,11 @@ def main() -> int:
     ap.add_argument("--prompt", default=PROMPT)
     ap.add_argument("--seed", type=int, default=4242)
     ap.add_argument("--server", default=BASE)
+    ap.add_argument("--mask", default=MASK)
+    ap.add_argument("--plate", default=PLATE)
     args = ap.parse_args()
 
+    plate_name = _ensure_assets(args.mask, args.plate)
     base = args.server.rstrip("/")
     for _ in range(120):
         try:
@@ -115,7 +143,8 @@ def main() -> int:
         print("ComfyUI is not up at", base, file=sys.stderr)
         return 1
 
-    body = {"prompt": graph(args.prompt, args.seed), "client_id": "jarjar-p3"}
+    body = {"prompt": graph(args.prompt, args.seed, args.mask, plate_name),
+            "client_id": "jarjar-p3"}
     r = requests.post(base + "/prompt", json=body, timeout=30)
     print("submit", r.status_code)
     if r.status_code != 200:
