@@ -11,7 +11,86 @@ boards + iron straps + brass corners + rivets + rim + latch + hinges. If every
 part is its own Gaussian layer, each part can be rendered, inspected, edited,
 regenerated, or replaced independently, then recomposed and compared.
 
-## Pipeline tested
+## v2: SAM automatic masks (working, 2026-11-30)
+
+The VLM boxes were the weak link. `MeesaMultisMaker` already had the fix: a
+ComfyUI SAM pack. Installed into the portable server:
+
+- `custom_nodes/comfyui_segment_anything` (`storyicon/comfyui_segment_anything`)
+- `models/sams/sam_vit_b_01ec64.pth`
+- `models/grounding-dino/` (SwinT OGC weights + config)
+- Python deps: `segment_anything`, `timm`, `addict`, `yapf`
+
+Pipeline:
+
+```text
+reference view
+  -> SamAutomaticMaskGenerator (30 masks, 20 kept, NMS)
+  -> pick 10 diverse pieces (lid rim, lid wood, interior, front panel,
+     front strap, side strap, 2 brass corners, brass plate, latch)
+  -> project every gaussian; keep all under the mask on the front depth surface
+  -> smallest-mask-first partition (nested masks resolve correctly)
+  -> render each part alone + color map + recomposite
+```
+
+![SAM part atlas](splat_parts_sam_atlas.png)
+
+![SAM color-coded decomposition](splat_parts_sam_color.png)
+
+![SAM recomposite](splat_parts_sam_composite.png)
+
+| Part | Gaussians (assigned) |
+|---|---:|
+| Lid iron rim | 19,914 |
+| Lid wood panel | 17,052 |
+| Interior back panel | 9,955 |
+| Front wood panel | 4,255 |
+| Front iron strap | 6,796 |
+| Side iron strap | 2,285 |
+| Brass corner left / right | 1,682 / 2,099 |
+| Brass diamond plate | 1,869 |
+| Latch brass plate | 1,930 |
+| other / back | 194,339 |
+| **Recomposite PSNR** | **84.97 dB** |
+
+### Findings
+
+- **GroundingDINO text prompt was not enough.** “brass corner bracket” returned
+  the whole chest. Open-vocabulary detection is too coarse for this stylized
+  prop; SAM automatic masks are the right proposal engine.
+- **Box prompts clip.** A VLM box on the brass corner cut the bracket in half;
+  SAM returned a thin strip.
+- **Point prompts hit the wrong material.** The VLM’s “brass corner” box was on
+  the iron strap; a point there segmented the strap.
+- **SAM automatic masks are clean.** 30 masks, 20 kept, predicted IoU
+  0.88–0.99; panels, straps, rivets, brass corners, and the latch all separate.
+- **The lift is the C# `FromMask` idea.** Project all Gaussians, keep those under
+  the mask whose depth is on the front surface. This fills the whole panel
+  instead of only the seed centers.
+- **Smallest-mask-first is the right partition.** The lid rim mask contains the
+  lid wood; assigning the wood first leaves the rim only the ring.
+- **74% of Gaussians are still “other/back.”** A single view only labels the
+  visible front; the back, sides, and hidden shell remain. Full coverage needs
+  multi-view masks or a 3D-native part model.
+- **Licensing:** SAM and GroundingDINO are Apache-2.0; PartField (the other
+  splitter) is NVIDIA non-commercial. Keep that in mind before shipping.
+
+### Next
+
+1. Package as nodes: `SAM Auto Masks` → `Splat Part Split` → `Part Atlas`.
+2. Widen the mask set to cover the visible surface fully (front planks, bands,
+   hinges, all four corners).
+3. Per-part regeneration: render one part, Flux 2 + TripoSplat a new one from
+   its VLM prompt, fit it back, compare.
+4. Multi-view SAM masks fused into a 3D part hull.
+
+## v1: VLM boxes + material masks (coarse)
+
+The first pass used Qwen 3.5 part boxes and material masks. It proved the
+lossless-layer idea but the boxes were too coarse. Kept here as the baseline.
+
+
+### v1 pipeline
 
 1. Reference view of the chest: `output/splat_region_proto/front_000.png`.
 2. **Qwen 3.5 4B** (Ollama, vision) proposes up to 10 parts with name, material,
