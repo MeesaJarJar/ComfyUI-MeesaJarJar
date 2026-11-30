@@ -1,7 +1,8 @@
 # Multi-part splat decomposition (research prototype)
 
-Status: prototype, 2026-11-30. Not a node yet.  
-Code: `tests/proto_splat_parts.py`  
+Status: working nodes, 2026-11-30.  
+Nodes: `JarJar: SAM Auto Masks` → `JarJar: Splat Part Split`  
+Code: `nodes/splat_part_nodes.py`, prototypes in `tests/`  
 Outputs: `D:\ComfyUIPortable\ComfyUI\output\splat_parts\`
 
 ## Idea
@@ -53,6 +54,36 @@ reference view
 | other / back | 194,339 |
 | **Recomposite PSNR** | **84.97 dB** |
 
+### Nodes
+
+Two nodes wrap the v2 pipeline, both under the `JarJar/3D` category:
+
+| Node | In | Out |
+|---|---|---|
+| `JarJar: SAM Auto Masks` | image, `model_name`, `points_per_side`, `pred_iou_thresh`, `stability_thresh`, `min_area_px`, `max_masks`, `nms_iou` | `masks` (MASK batch), `count`, `boxes_json`, `preview` |
+| `JarJar: Splat Part Split` | splat, `camera_info`, `masks`, `width`, `height`, `depth_tol`, `min_mask_px`, `min_part_pts`, `background` | `atlas`, `color_map`, `composite`, `parts_json`, `count` |
+
+`Splat Part Split` writes `output/3d/splat_parts_<timestamp>/part_XX.ply`, one
+standard binary 3DGS file per part with every attribute preserved
+(`f_dc`, and `f_rest` when K > 1), so a part can be loaded or regenerated on its
+own. Parts under `min_part_pts` are folded back into the base layer instead of
+becoming junk pieces; the first run produced a 549-Gaussian sliver of edge
+lines, which is now swallowed by the base. The SAM checkpoint is cached on CPU
+and only moved to the GPU for the mask pass, so it does not hold ~2.9 GB of VRAM
+for the rest of the graph.
+
+Node run on the chest (768×768, 32 points/side, `max_masks` 12, `min_part_pts`
+800): **11 parts, base 186,721, recomposite PSNR 84.97 dB**, 1.4 s for the split.
+The color map covers the visible front cleanly; the gray base is the unseen
+back/sides/hidden shell. Every written part PLY round-trips through
+`JarJarSplatLoadPLY` with the same look as its atlas thumbnail.
+
+![Node part atlas](splat_parts_node_atlas.png)
+
+![Node color-coded decomposition](splat_parts_node_color.png)
+
+![Node recomposite](splat_parts_node_composite.png)
+
 ### Findings
 
 - **GroundingDINO text prompt was not enough.** “brass corner bracket” returned
@@ -77,12 +108,13 @@ reference view
 
 ### Next
 
-1. Package as nodes: `SAM Auto Masks` → `Splat Part Split` → `Part Atlas`.
+1. Per-part regeneration: render one part, Flux 2 + TripoSplat a new one from
+   its VLM prompt, fit it back with `Splat Fit Part`, compare per-part and
+   whole-object renders.
 2. Widen the mask set to cover the visible surface fully (front planks, bands,
    hinges, all four corners).
-3. Per-part regeneration: render one part, Flux 2 + TripoSplat a new one from
-   its VLM prompt, fit it back, compare.
-4. Multi-view SAM masks fused into a 3D part hull.
+3. Multi-view SAM masks fused into a 3D part hull; that is what fills the
+   remaining base layer.
 
 ## v1: VLM boxes + material masks (coarse)
 
