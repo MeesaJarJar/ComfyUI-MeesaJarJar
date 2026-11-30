@@ -1,6 +1,6 @@
 # Multi-part splat decomposition (research prototype)
 
-Status: working nodes, 2026-11-30.  
+Status: working nodes (v2) + multi-view and recreation prototypes (v3/v4), 2026-11-30.  
 Nodes: `JarJar: SAM Auto Masks` → `JarJar: Splat Part Split`  
 Code: `nodes/splat_part_nodes.py`, prototypes in `tests/`  
 Outputs: `D:\ComfyUIPortable\ComfyUI\output\splat_parts\`
@@ -11,6 +11,163 @@ Treat one Gaussian splat as a **sum of parts**: a chest is not one object, it is
 boards + iron straps + brass corners + rivets + rim + latch + hinges. If every
 part is its own Gaussian layer, each part can be rendered, inspected, edited,
 regenerated, or replaced independently, then recomposed and compared.
+
+## v3: Multi-view SAM (surface atlas, working, 2026-11-30)
+
+The front-view split only labels what one camera sees: 11 parts covering 28.8%
+of the gaussians, with the other 71.2% in the base layer. Orbit renders show a
+coherent back, sides, lid exterior and hinges (TripoSplat synthesizes them from
+the single input image), so the base is mostly **unseen surface**, not hidden
+geometry.
+
+Approach:
+
+```text
+6 orbit views (az 0,60,120,180,240,300; elev 10, fov 45, d = 1.15 * bbox diag)
+  -> SAM automatic masks per view (24 points/side, <= 10 masks after NMS)
+  -> lift each mask to 3D on that view's front depth surface
+  -> drop proposals above 30% of all gaussians (whole-object masks)
+  -> fuse proposals with 3D IoU >= 0.2 (size-capped union-find)
+  -> smallest-cluster-first partition, min 800 gaussians per part
+```
+
+![Six orbit views](splat_parts_multiview_views.png)
+
+![Multi-view part atlas (32 parts)](splat_parts_multiview_atlas.png)
+
+![Color map from the back](splat_parts_multiview_color.png)
+
+### Numbers
+
+| Measurement | Front-only (v2 node) | Multi-view (v3) |
+|---|---:|---:|
+| Proposals | 12 masks | 55 (of 60) |
+| Parts | 11 | 32 |
+| Labeled gaussians | 75,455 (28.8%) | **169,967 (64.8%)** |
+| Base layer | 186,721 (71.2%) | **92,209 (35.2%)** |
+| Recomposite PSNR | 84.97 dB | **95.82 dB** |
+| Runtime | 1.4 s (masks ready) | 19 s cold, 6.5 s with cached masks |
+
+The composite contains every gaussian exactly once in both cases, so both are
+effectively lossless (MSE ~1e-9). The 84.97 / 95.82 dB difference is rasterizer
+tie-breaking from a different row order, not coverage.
+
+### Merge threshold is the tuning knob
+
+| 3D IoU | Clusters | Parts | Base | Note |
+|---:|---:|---:|---:|---|
+| 0.45, no caps | 51 | 50 | 2.2% | over-segmented; 9 merges |
+| 0.20 + caps | 32 | 32 | 35.2% | sane pieces; 23 merges |
+| 0.20, no caps | 29 | 29 | 2.2% | one 145k "whole chest" catch-all |
+
+Without dropping whole-object proposals, the largest SAM mask in each view
+merges transitively with every panel it overlaps, producing a catch-all that
+swallows 55% of the object. Capping proposals and clusters at 30% of the
+gaussians removes it.
+
+### Findings
+
+- **Multi-view turns the base into parts.** The back panels, back straps, hinge
+  plates, lid exterior and rim halves all become their own pieces.
+- **These are surface patches, not solids.** The lid rim's front and back faces
+  come out as two parts (28 and 31 in the atlas) because a lift only sees one
+  surface per view. A physical part needs a thickness merge or a 3D-native
+  grouping; otherwise replacing one face leaves the other.
+- **Adjacent views of the same part only overlap ~0.3 in 3D.** At 60° the lift
+  keeps a different subset of gaussians (occlusion and grazing angles), so the
+  merge threshold has to be loose. A stricter threshold duplicates parts; a
+  looser one chains them into blobs.
+- **Fusion is cheap.** The whole 6-view split is 6.5 s once masks exist; SAM is
+  the only slow stage (~2.5 s/view).
+
+Script: `tests/proto_splat_parts_multiview.py` (env: `REUSE_MASKS=1`,
+`MERGE_IOU`, `MIN_PART_PTS`). Outputs: `output/splat_parts/multiview/`
+(`atlas.png`, `color_*.png`, `views.png`, `base.ply`, `part_XX.ply`,
+`report.json`, `masks/*.npy`).
+
+## v4: Per-part recreation (Flux 2 + TripoSplat, working, 2026-11-30)
+
+The point of splitting is to be able to **replace one part** and keep the rest
+of the object bit-identical. The flow uses only shipped nodes:
+
+```text
+chest + SAM mask for one part
+  -> SelectView (the view the mask was painted on)
+  -> SelectRegion (protrusion peels the metal off the wood)
+  -> CutRegion (hole frame: centre/normal/radius in splat space)
+  -> plate: render the region alone at the same camera, crop to its mask bbox,
+     upscale to 1024 on white
+  -> Flux 2 Klein 4B img2img (denoise 0.65, 8 steps, cfg 4.5)
+  -> BiRefNet matte -> TripoSplatPreprocessImage -> TripoSplat (64,800 gaussians)
+  -> Splat Fit Part (silhouette search, cut remainder, camera + mask)
+  -> SaveSplat + renders of the merged result
+```
+
+### Result: flat rim band (part_23)
+
+| Measurement | Value |
+|---|---:|
+| Multi-view part / selected region | 6,316 / 2,464 gaussians |
+| Cut removed / collar | 1,076 / 3,482 |
+| Flux 2 img2img | 8 steps, 1024², 10.1 s |
+| TripoSplat | 20 steps, 64,800 gaussians, 32.7 s |
+| Fit Part | 0.42 s, **IoU 0.501** (bbox baseline 0.434) |
+| Fit area ratio / scale | 0.973 / 0.528 |
+| Merged splat | 323,436 gaussians |
+| End-to-end | **101.6 s** |
+
+The generated band is a clean engraved brass/iron strip; the fit seats it on the
+top rim, follows the silhouette, and the old band is gone. It reads as a
+decorative replacement rather than a texture swap.
+
+![Flux 2 recreation of the rim band](splat_parts_recreate_flux.png)
+
+![Before and after (front view)](splat_parts_recreate_before_after.png)
+
+![Fitted band, camera of the source mask](splat_parts_recreate_result.png)
+
+### Result: corner bracket (part_20) - known limit
+
+Flux produced a convincing ornate corner bracket, but `Splat Fit Part` scored
+**IoU 0.000** and left it floating beside the chest.
+
+The hole frame is a PCA of the cut region. A corner bracket wraps two faces, so
+its mean normal points diagonally out of the corner - measured
+`(0.15, -0.63, -0.76)` versus `(-0.01, -0.15, -0.99)` for the flat band - and its
+centre sits inside the L-shape rather than on a face. `Fit Part` seats the
+part's rear on the rim plane along that averaged normal, which pushes it
+outward. The silhouette search only shifts ±12.5% of the hole size, far too
+little to recover.
+
+![Flux 2 corner bracket](splat_parts_recreate_corner_flux.png)
+
+![Corner bracket floating: averaged hole normal](splat_parts_recreate_corner.png)
+
+Fixes, in order of effort: cut one flat face at a time and fit per face; fit
+with `camera_info=None` so the bbox fallback drives the search; or compute the
+hole normal from the dominant normal cluster instead of the mean (a node
+change). `match_stats=False` and a silhouette mask are otherwise fine.
+
+### Pitfalls found while testing
+
+- **Never auto-frame a tiny part.** `SelectView` on a 2.5k-gaussian part with
+  `distance_scale=1.35` makes single gaussians cover huge screen areas; one
+  1024² render took **205 s**. Render the part at the object camera, then crop
+  and upscale. Same render then takes 0.1 s.
+- **Restart ComfyUI between long generation runs.** On a 12 GB card with 32 GB
+  RAM, a second Flux + TripoSplat run reused staged models and `VAEEncode`
+  alone took **1056 s** (vs 1.1 s cold); `RemoveBackground` took 393 s. A fresh
+  server brings the whole flow back to ~100 s.
+- **The generated part is a relief.** TripoSplat turns a single image into a
+  shallow 3D plate, so a replacement band has thickness only near its
+  silhouette. `match_stats` cannot hide that; a second view or a geometry-aware
+  part generator is the next step.
+- **Keep the source camera.** Fit uses `camera_info` + `mask` both for the
+  silhouette score and for the rim-depth measurement; changing width/height
+  after painting the mask breaks the correspondence.
+
+Scripts: `tests/splat_part_recreate_select.py` (extract + plate) and
+`tests/splat_part_recreate.py` (full recreate graph).
 
 ## v2: SAM automatic masks (working, 2026-11-30)
 
@@ -108,13 +265,9 @@ back/sides/hidden shell. Every written part PLY round-trips through
 
 ### Next
 
-1. Per-part regeneration: render one part, Flux 2 + TripoSplat a new one from
-   its VLM prompt, fit it back with `Splat Fit Part`, compare per-part and
-   whole-object renders.
-2. Widen the mask set to cover the visible surface fully (front planks, bands,
-   hinges, all four corners).
-3. Multi-view SAM masks fused into a 3D part hull; that is what fills the
-   remaining base layer.
+Both follow-ups shipped as prototypes above: v3 covers the back/sides, v4 puts
+a generated part back. The remaining work is a multi-view split node and a
+physical-part (thickness) merge.
 
 ## v1: VLM boxes + material masks (coarse)
 
