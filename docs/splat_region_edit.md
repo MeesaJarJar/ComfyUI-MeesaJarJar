@@ -1,4 +1,4 @@
-﻿# Splat region editing (P0 + P1 + P2)
+﻿# Splat region editing (P0 + P1 + P2 + P3)
 
 Non-destructive, region-scoped editing for gaussian splats. Select a part from a
 painted 2D view, cut it out, plan region-centric views, bake generated views back
@@ -12,7 +12,8 @@ All edit nodes accept **batch size 1** and preserve SH bands above 0.
 
 | Node | Purpose |
 |---|---|
-| `JarJar: Splat Select View` | Render the exact view you will paint; outputs image, alpha, camera, width, height. |
+| `JarJar: Load Splat PLY` | Path -> live `SPLAT` (no mesh reconstruction), with optional stride subsample. |
+| `JarJar: Splat Select View` | Render the exact view you will paint; outputs image, alpha, camera, width, height. Orbit angles when no camera is wired. |
 | `JarJar: Splat Select Region` | Painted mask -> `region` + `remainder` + red overlay + JSON info. |
 | `JarJar: Splat Cut Region` | Remove the region plus a margin, keep a collar; returns the cut `remainder`. |
 | `JarJar: Splat Region Views` | 8 region-centric views, hole masks, depth/normal priors, `cameras_json`, contact sheet. |
@@ -83,6 +84,63 @@ so the untouched geometry is a leading bit-identical block.
      length axis); `scale`, `rot_x/y/z` (hole axes) and `offset_x/y/z` apply on
      top. `match_stats` matches gaussian scale/opacity to the local remainder.
 6. Save the merged splat, or feed `part` to a later Local Fit stage.
+
+## Prompt-driven replacement, end-to-end (P3)
+
+One graph, no manual part handling:
+
+1. Select / cut / backfill the chest hole (P2 flow).
+2. **Flux 2 Klein 4B** text-to-image: 4 steps, cfg 5, 1024x1024, prompt
+   describing the isolated part on white.
+3. **BiRefNet** matte -> `TripoSplatPreprocessImage` (1024, erode 2).
+4. **TripoSplat**: DINOv3 ViT-H + Flux 2 VAE conditioning, 20 steps cfg 3,
+   64,800 gaussians.
+5. `Splat Fit Part` (silhouette, `match_stats=False`) -> `Save Splat`.
+
+The part prompt matters. Ask for a **backplate** as well as the handle:
+"a single wide horizontal antique brass bail handle ... U-shaped loop with two
+round mounting plates ... wider than tall". The backplate is what covers the
+plate-shaped hole left by the old handle.
+
+<table><tr>
+<td width="50%"><img src="splat_region_p3_part.png" alt="Flux 2 generated backplate bail handle" width="100%"><br>
+<em>Flux 2 output, 1024², isolated on white.</em></td>
+<td width="50%"><img src="splat_region_p3_result.png" alt="Fitted handle on the chest" width="100%"><br>
+<em>Fitted result, 35° view below.</em></td>
+</tr></table>
+
+![Fitted result at 35 degrees](splat_region_p3_result_35.png)
+
+Measured on the chest (262,176 points):
+
+| Measurement | Value |
+|---|---:|
+| Chest part of the graph | cached after the first run; ~5 s when re-executed |
+| Flux 2 | 4 steps, 1024², ~10-40 s (text-encoder residency dominates) |
+| BiRefNet matte | ~1 s |
+| TripoSplat | 20 steps, 64,800 gaussians, ~34 s |
+| Fit Part | ~0.4 s, silhouette mode |
+| Final splat | 326,061 gaussians |
+| Part bbox | 0.76 x 1.00 x 1.03 (position-scaled to the hole) |
+| End-to-end wall time, fresh seed | **77.3 s** |
+
+The headless graph is `tests/splat_region_p3_api.py`:
+
+```powershell
+D:\ComfyUIPortable\python_embeded\python.exe tests\splat_region_p3_api.py `
+  --prompt "a wide horizontal antique brass bail handle with a backplate" `
+  --seed 4242
+```
+
+It submits the graph to a running ComfyUI, waits, and prints the saved PLY and
+preview images. The same chain wires in the UI; the only manual step is painting
+the selection mask.
+
+**What worked:** the part frame mapping (image plane y-z, +x front), the
+backplate covering the hole, and silhouette scale anchoring. **What still
+needs work:** single-image part geometry is a relief, not a full 3D handle; the
+backplate can be too flat; the graft plate is cloned from the chest in the demo,
+so a generative plate is still preferable for a production result.
 
 ## Region Views framing
 

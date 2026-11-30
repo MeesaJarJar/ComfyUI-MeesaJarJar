@@ -1,4 +1,4 @@
-"""P2 acceptance test for splat region editing.
+﻿"""P2 acceptance test for splat region editing.
 
 Run with the embedded python:
 
@@ -67,7 +67,7 @@ FEATHER = 0.01
 
 EXPECTED_PLY_POINTS = 262176
 EXPECTED_PART_POINTS = 64800
-EXPECTED_NODES = 68
+EXPECTED_NODES = 69
 P2_NODE_IDS = ["JarJarSplatHoleBackfill", "JarJarSplatFitPart"]
 ALL_NODE_IDS = [
     "JarJarSplatSelectView", "JarJarSplatSelectRegion", "JarJarSplatCutRegion",
@@ -744,3 +744,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

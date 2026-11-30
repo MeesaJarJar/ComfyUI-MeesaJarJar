@@ -17,6 +17,7 @@ Workflow (stock ComfyUI):
 import json
 import logging
 import math
+import os
 import time
 
 import numpy as np
@@ -25,8 +26,13 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 
 import comfy.model_management
-from comfy_api.latest import IO
-from comfy_extras.nodes_gaussian_splat import _lookat_camera_info, _render_gaussian
+import folder_paths
+from comfy_api.latest import IO, Types
+from comfy_extras.nodes_gaussian_splat import (
+    _lookat_camera_info,
+    _parse_ply_gaussian,
+    _render_gaussian,
+)
 
 try:  # imported as a module: nodes/ is on sys.path (smoke test, ad-hoc scripts)
     from splat_region_core import (
@@ -135,6 +141,22 @@ def _camera_summary(camera_info):
         if k in camera_info:
             out[k] = camera_info[k]
     return out
+
+
+def _orbit_view_camera(positions, fov, azimuth_deg, elevation_deg, distance_scale,
+                       device):
+    """Deterministic orbit camera around the bbox centre, in the viewer frame."""
+    pts = np.asarray(positions.detach().cpu().numpy(), np.float32)
+    lo, hi, diag = bbox_of(pts)
+    center_s = (lo + hi) * 0.5
+    center_w = _world(center_s)
+    az, el = math.radians(float(azimuth_deg)), math.radians(float(elevation_deg))
+    direction = np.array([math.cos(el) * math.sin(az), math.sin(el),
+                          math.cos(el) * math.cos(az)], np.float32)
+    dist = (0.5 * max(float(diag), 1e-6)) / math.tan(
+        math.radians(float(fov)) / 2.0) * float(distance_scale)
+    eye = center_w + direction * dist
+    return _lookat_camera_info(eye, center_w, float(fov), device)
 
 
 def _auto_front_camera(positions, fov, device):
@@ -1033,6 +1055,15 @@ class JarJarSplatSelectView(IO.ComfyNode):
                 IO.Float.Input("fov", default=45.0, min=10.0, max=100.0, step=1.0,
                                tooltip="Only used when auto-framing (no camera_info)."),
                 IO.Color.Input("background", default="#202020"),
+                IO.Float.Input("azimuth_deg", default=90.0, min=-180.0, max=180.0, step=1.0,
+                               advanced=True,
+                               tooltip="Orbit azimuth used when camera_info is empty. 90 looks along +X, 0 along +Z (planner frame)."),
+                IO.Float.Input("elevation_deg", default=6.0, min=-89.0, max=89.0, step=1.0,
+                               advanced=True,
+                               tooltip="Orbit elevation used when camera_info is empty."),
+                IO.Float.Input("distance_scale", default=1.08, min=0.5, max=4.0, step=0.01,
+                               advanced=True,
+                               tooltip="Distance multiplier on the bbox-framed orbit distance."),
             ],
             outputs=[
                 IO.Image.Output(display_name="image"),
@@ -1046,7 +1077,8 @@ class JarJarSplatSelectView(IO.ComfyNode):
 
     @classmethod
     def execute(cls, splat, camera_info=None, width=1024, height=1024, fov=45.0,
-                background="#202020") -> IO.NodeOutput:
+                background="#202020", azimuth_deg=90.0, elevation_deg=6.0,
+                distance_scale=1.08) -> IO.NodeOutput:
         b = int(splat.positions.shape[0])
         if b != 1:
             raise ValueError(
@@ -1059,7 +1091,9 @@ class JarJarSplatSelectView(IO.ComfyNode):
 
         auto = camera_info is None
         if auto:
-            camera_info = _auto_front_camera(pos, float(fov), dev)
+            camera_info = _orbit_view_camera(
+                pos, float(fov), float(azimuth_deg), float(elevation_deg),
+                float(distance_scale), dev)
         cam = dict(camera_info)
 
         rgb = sh_to_rgb(sh)
@@ -1838,7 +1872,68 @@ class JarJarSplatBakeArbitraryViews(IO.ComfyNode):
         return IO.NodeOutput(out, json.dumps(stats, indent=2))
 
 
+class JarJarSplatLoadPLY(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="JarJarSplatLoadPLY",
+            display_name="JarJar: Load Splat PLY",
+            category=_CAT,
+            description=(
+                "Load a gaussian-splat PLY from a path into the live SPLAT type "
+                "(no mesh reconstruction). Absolute, or relative to the output "
+                "folder. Keeps every SH band and all gaussian attributes."
+            ),
+            inputs=[
+                IO.String.Input("file_path", default="", multiline=False,
+                                tooltip="Splat PLY path (absolute or relative to the output folder)."),
+                IO.Int.Input("max_points", default=0, min=0, max=5000000, step=1000,
+                             advanced=True,
+                             tooltip="0 = keep every gaussian; otherwise deterministic stride subsample."),
+            ],
+            outputs=[
+                IO.Splat.Output(display_name="splat"),
+                IO.Int.Output(display_name="count"),
+                IO.String.Output(display_name="info"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, file_path, max_points=0) -> IO.NodeOutput:
+        path = (file_path or "").strip().strip('"').strip("'")
+        if not path:
+            raise ValueError("JarJarSplatLoadPLY needs a file_path.")
+        if not os.path.isabs(path):
+            path = os.path.join(folder_paths.get_output_directory(), path)
+        if not os.path.isfile(path):
+            raise ValueError(f"Splat PLY not found: {path}")
+        if os.path.splitext(path)[1].lower() != ".ply":
+            raise ValueError(f"JarJarSplatLoadPLY needs a .ply file, got: {path}")
+        with open(path, "rb") as fh:
+            xyz, scale, rot, opacity, sh = _parse_ply_gaussian(fh.read())
+        n_total = int(xyz.shape[0])
+        idx = None
+        if int(max_points) > 0 and n_total > int(max_points):
+            idx = torch.linspace(0, n_total - 1, int(max_points)).long().unique()
+            xyz, scale, rot = xyz[idx], scale[idx], rot[idx]
+            opacity, sh = opacity[idx], sh[idx]
+        dev = comfy.model_management.get_torch_device()
+        t = lambda a: torch.as_tensor(a, dtype=torch.float32, device=dev)
+        splat = Types.SPLAT(
+            t(xyz)[None], t(scale)[None], t(rot)[None],
+            t(opacity)[:, None][None], t(sh)[None],
+        )
+        n = int(splat.positions.shape[1])
+        info = {
+            "path": path, "count": n, "total": n_total,
+            "sh_bands": int(sh.shape[1]), "subsampled": idx is not None,
+        }
+        log.info("Splat Load PLY: %s -> %d gaussians (K=%d)", path, n, sh.shape[1])
+        return IO.NodeOutput(splat, n, json.dumps(info, indent=2))
+
+
 NODE_CLASS_MAPPINGS = {
+    "JarJarSplatLoadPLY": JarJarSplatLoadPLY,
     "JarJarSplatSelectView": JarJarSplatSelectView,
     "JarJarSplatSelectRegion": JarJarSplatSelectRegion,
     "JarJarSplatCutRegion": JarJarSplatCutRegion,
@@ -1850,6 +1945,7 @@ NODE_CLASS_MAPPINGS = {
     "JarJarSplatFitPart": JarJarSplatFitPart,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "JarJarSplatLoadPLY": "JarJar: Load Splat PLY",
     "JarJarSplatSelectView": "JarJar: Splat Select View",
     "JarJarSplatSelectRegion": "JarJar: Splat Select Region",
     "JarJarSplatCutRegion": "JarJar: Splat Cut Region",

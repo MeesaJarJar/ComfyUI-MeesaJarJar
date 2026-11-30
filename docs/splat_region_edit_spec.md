@@ -498,5 +498,32 @@ image-edit model with an explicit removal instruction (Flux 2 edit), or clone a
 clean symmetric region. The node supports an arbitrary image, so this is a
 workflow choice, not a code limitation.
 
+### 2026-11-29 — P3 end-to-end replacement
+
+One headless ComfyUI graph now does:
+
+```text
+Load Splat -> Select View -> mask -> Select Region -> Cut
+           -> Hole Backfill (cloned plate)
+Flux 2 Klein (4 steps, 1024) -> BiRefNet -> TripoSplat (64.8k)
+           -> Fit Part (silhouette, match_stats off) -> Save Splat
+```
+
+- Fresh-seed wall time **77.3 s** (part models recomputed); cached chest chain
+  plus cached part nodes runs in ~5 s.
+- Final splat **326,061** gaussians; saved PLY round-trips.
+- Seed 4242 produced a horizontal bail with a wide backplate; seed 7777
+  produced a T-bar with a tall ornate backplate. Both fit and cover the hole.
+- **The backplate is the key prompt ingredient.** It covers the plate-shaped
+  hole that a bare handle cannot, and makes the backfill mostly hidden.
+- Remaining limits: single-image parts are reliefs, the backplate can be too
+  flat or wrong aspect, and the demo plate is cloned from the chest rather than
+  generatively inpainted. A silhouette/AI candidate selector is still the next
+  improvement.
+- Reproduce: `tests/splat_region_p3_api.py --seed 7777`. Outputs:
+  `output/splat_region_api/p3_00002.ply`, `p3_part_00002_.png`,
+  `p3b_0_crop.png`.
+
+
 
 

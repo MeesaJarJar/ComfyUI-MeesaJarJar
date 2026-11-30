@@ -1,4 +1,4 @@
-"""P1 acceptance test for splat region editing.
+﻿"""P1 acceptance test for splat region editing.
 
 Run with the embedded python:
 
@@ -75,7 +75,7 @@ TARGET_PX = 3.0
 MAX_CHILDREN = 8
 
 EXPECTED_PLY_POINTS = 262176
-EXPECTED_NODES = 66
+EXPECTED_NODES = 69
 REGION_NODE_IDS = [
     "JarJarSplatSelectView", "JarJarSplatSelectRegion", "JarJarSplatCutRegion",
     "JarJarSplatRegionViews", "JarJarSplatRegionRetexture",
@@ -200,7 +200,7 @@ def _pack_registration(checks):
     spec.loader.exec_module(mod)
     present = {i: i in mod.NODE_CLASS_MAPPINGS for i in REGION_NODE_IDS}
     count = len(mod.NODE_CLASS_MAPPINGS)
-    _check(checks, "pack registers 66 nodes including the 4 P1 nodes",
+    _check(checks, "pack registers 68 nodes including the 4 P1 and 2 P2 nodes",
            count == EXPECTED_NODES and all(present.values()),
            node_count=count, expected=EXPECTED_NODES, new_ids=present)
     return mod, count
@@ -928,3 +928,4 @@ def _kind_list(count):
 
 if __name__ == "__main__":
     sys.exit(main())
+
