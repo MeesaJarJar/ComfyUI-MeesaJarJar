@@ -1,4 +1,4 @@
-"""Pure torch/numpy helpers for splat region editing (P0).
+"""Pure torch/numpy helpers for splat region editing (P0 + P1).
 
 No ComfyUI imports live here on purpose: everything in this module is testable
 with the embedded python alone. The camera math mirrors
@@ -12,13 +12,16 @@ with the embedded python alone. The camera math mirrors
 * Pixel ownership is ``round(u)`` / ``round(v)`` exactly as the rasterizer
   sizes its kernels (``cxr = cx.round()``).
 
-Helpers cover: camera basis + projection, centre-pixel depth/ID buffers,
-mask -> seed ids, KD-tree region growth (optional colour gate), PCA frame,
-SPLAT subset/merge/pad, and the ghost+red overlay composite.
+P1 adds: look-at camera construction, deterministic region cameras, liberal
+``cameras_json`` parsing, bilinear image sampling, the vectorized multi-view
+bake (with facing/inverse-depth weights and a hole-perfect depth test), the
+luminance frequency split, feather weights, texel-split children and the
+contact sheet composite.
 """
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -32,13 +35,19 @@ EPS = 1e-8
 
 __all__ = [
     "C0", "EPS",
-    "hex_to_rgb", "sh_to_rgb",
+    "hex_to_rgb", "sh_to_rgb", "rgb_to_sh_dc",
+    "srgb_to_linear", "linear_to_srgb", "luminance",
     "quat_to_mat", "camera_basis", "project_points",
+    "look_at_camera_info", "region_cameras",
     "centre_buffers", "mask_to_seed_ids",
     "grow_region", "knn_pca_normals", "pca_frame", "bbox_of",
     "splat_arrays", "make_splat", "subset_splat",
     "complement_splat", "merge_splats", "pad_sh",
     "overlay_composite", "derived_counts",
+    "parse_cameras_json", "bilinear_sample", "bake_view_colors", "cull_to_view",
+    "psnr_from_sums", "feather_alpha", "knn_mean",
+    "preserve_luminance", "max_projected_radius", "split_parents",
+    "hole_mask", "contact_sheet", "world_to_splat", "splat_to_world",
 ]
 
 
@@ -55,6 +64,39 @@ def sh_to_rgb(sh: torch.Tensor) -> torch.Tensor:
     """(N, K, 3) SH -> (N, 3) base RGB, clipped (renderer's DC decode)."""
     rgb = sh[:, 0, :] * C0 + 0.5
     return rgb.clamp(0.0, 1.0)
+
+
+def rgb_to_sh_dc(rgb: torch.Tensor) -> torch.Tensor:
+    """(N, 3) display RGB in [0,1] -> SH band-0 coefficients (renderer inverse)."""
+    return (rgb - 0.5) / C0
+
+
+def srgb_to_linear(c: torch.Tensor) -> torch.Tensor:
+    """Display sRGB -> linear light, exactly like the renderer."""
+    return torch.where(c <= 0.04045, c / 12.92, ((c.clamp_min(0) + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(c: torch.Tensor) -> torch.Tensor:
+    """Linear light -> display sRGB, exactly like the renderer."""
+    return torch.where(c <= 0.0031308, c * 12.92, 1.055 * c.clamp_min(0) ** (1 / 2.4) - 0.055)
+
+
+def luminance(rgb_linear: torch.Tensor) -> torch.Tensor:
+    """Rec.709 luminance of linear RGB (..., 3) -> (...)."""
+    return (rgb_linear * torch.as_tensor(
+        [0.2126, 0.7152, 0.0722], dtype=rgb_linear.dtype,
+        device=rgb_linear.device)).sum(-1)
+
+
+def world_to_splat(p):
+    """Three.js world -> splat frame: (x, y, z) -> (x, -y, -z)."""
+    return np.asarray(p, np.float32) * np.array([1.0, -1.0, -1.0], np.float32)
+
+
+def splat_to_world(p):
+    """Splat -> three.js world; the same (x,-y,-z) involution."""
+    return np.asarray(p, np.float32) * np.array([1.0, -1.0, -1.0], np.float32)
+
 
 
 def bbox_of(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
@@ -181,6 +223,231 @@ def project_points(positions, camera_info: dict, width: int, height: int, device
         "px": px.clamp(0, int(width) - 1), "py": py.clamp(0, int(height) - 1),
         "focal": f, "basis": b,
     }
+
+
+# --------------------------------------------------------------------------- P1 cameras
+def _mat_to_quat_np(m: np.ndarray) -> np.ndarray:
+    """(3,3) -> wxyz quaternion; same stable 4-candidate method as the renderer."""
+    m00, m11, m22 = m[0, 0], m[1, 1], m[2, 2]
+    q2 = np.array([1 + m00 + m11 + m22, 1 + m00 - m11 - m22,
+                   1 - m00 + m11 - m22, 1 - m00 - m11 + m22], np.float64)
+    cand = np.stack([
+        [q2[0], m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1]],
+        [m[2, 1] - m[1, 2], q2[1], m[1, 0] + m[0, 1], m[0, 2] + m[2, 0]],
+        [m[0, 2] - m[2, 0], m[1, 0] + m[0, 1], q2[2], m[1, 2] + m[2, 1]],
+        [m[1, 0] - m[0, 1], m[0, 2] + m[2, 0], m[1, 2] + m[2, 1], q2[3]],
+    ], 0)
+    q = cand[int(np.argmax(q2))]
+    return q / max(float(np.linalg.norm(q)), 1e-12)
+
+
+def look_at_camera_info(eye, target, fov, zoom=1.0, camera_type="perspective") -> dict:
+    """World-frame eye/target -> camera_info dict (renderer's three.js look-at).
+
+    Mirrors ``_lookat_camera_info``: camera local +Z = eye - target, world +Y
+    up, quaternion wxyz. Everything in the dict is plain JSON-serializable.
+    """
+    eye = np.asarray(eye, np.float64).reshape(3)
+    target = np.asarray(target, np.float64).reshape(3)
+    z = eye - target
+    nz = float(np.linalg.norm(z))
+    if nz < 1e-9:
+        raise ValueError("look_at_camera_info: eye and target are identical")
+    z = z / nz
+    up0 = np.array([0.0, 1.0, 0.0])
+    if abs(float(z @ up0)) > 0.999:
+        up0 = np.array([0.0, 0.0, 1.0])
+    x = np.cross(up0, z)
+    x = x / max(float(np.linalg.norm(x)), 1e-12)
+    y = np.cross(z, x)
+    q = _mat_to_quat_np(np.stack([x, y, z], 1))
+
+    def xyz(v):
+        return {"x": float(v[0]), "y": float(v[1]), "z": float(v[2])}
+
+    return {"position": xyz(eye), "target": xyz(target),
+            "quaternion": {"x": float(q[1]), "y": float(q[2]),
+                           "z": float(q[3]), "w": float(q[0])},
+            "fov": float(fov), "cameraType": str(camera_type), "zoom": float(zoom)}
+
+
+def region_cameras(frame: dict, count: int = 8, fov: float = 40.0,
+                   margin: float = 0.35, seed: int = 0):
+    """Deterministic hemisphere of cameras around a region frame.
+
+    ``frame`` is a ``pca_frame`` dict (splat frame). All but two views sit on a
+    hemisphere around the region normal at ``1.4x..2.2x`` the region radius
+    (scaled by ``1+margin`` as the framing margin); the last two are wider
+    context views at ``3x``. The count includes the context views.
+
+    Returns a list of dicts with ``camera_info`` (world frame), ``kind``,
+    ``distance``, ``azimuth_deg`` and ``elevation_deg`` (both relative to the
+    normal).
+    """
+    n = int(count)
+    if n < 2:
+        raise ValueError("region_cameras needs at least 2 views")
+    center = np.asarray(frame["center"], np.float64).reshape(3)
+    normal = np.asarray(frame["normal"], np.float64).reshape(3)
+    normal = normal / max(float(np.linalg.norm(normal)), 1e-12)
+    radius = float(frame.get("radius", 0.0) or 0.0)
+    if radius <= 1e-6:
+        radius = max(float(frame.get("bbox_diag", 0.0)) * 0.5, 1e-4)
+
+    helper = np.array([0.0, 1.0, 0.0]) if abs(float(normal[1])) < 0.9 else np.array([1.0, 0.0, 0.0])
+    t1 = np.cross(normal, helper)
+    t1 = t1 / max(float(np.linalg.norm(t1)), 1e-12)
+    t2 = np.cross(normal, t1)
+    rng = np.random.default_rng(int(seed) & 0x7FFFFFFF)
+
+    n_ctx = 2 if n >= 4 else 0
+    n_macro = max(n - n_ctx, 1)
+    base_az = float(rng.uniform(0.0, 2.0 * math.pi))
+    margin_scale = 1.0 + float(margin)
+
+    center_w = splat_to_world(center)
+    out = []
+
+    def add(kind, az, el, dist):
+        el = max(0.05, min(math.radians(88.0), el))
+        direction = (math.cos(el) * (math.cos(az) * t1 + math.sin(az) * t2)
+                     + math.sin(el) * normal)
+        eye = center + direction * dist
+        world_eye = splat_to_world(eye)
+        cam = look_at_camera_info(world_eye, center_w, float(fov))
+        out.append({"camera_info": cam, "kind": kind, "distance": float(dist),
+                    "azimuth_deg": float(math.degrees(az) % 360.0),
+                    "elevation_deg": float(math.degrees(el))})
+
+    for i in range(n_macro):
+        step = 2.0 * math.pi / n_macro
+        az = base_az + step * i + float(rng.uniform(-0.16, 0.16)) * step
+        el = math.radians(22.0 + 46.0 * (i + 0.5) / n_macro
+                          + float(rng.uniform(-4.0, 4.0)))
+        dist = radius * (1.4 + 0.8 * float(rng.uniform())) * margin_scale
+        add("macro", az, el, dist)
+    for j in range(n_ctx):
+        az = base_az + math.pi + math.pi * j
+        el = math.radians(34.0 + 10.0 * float(rng.uniform()))
+        add("context", az, el, radius * 3.0 * margin_scale)
+    return out
+
+
+def _camera_xyz(value, where: str) -> dict:
+    if isinstance(value, dict):
+        try:
+            return {"x": float(value.get("x", 0.0)), "y": float(value.get("y", 0.0)),
+                    "z": float(value.get("z", 0.0))}
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"cameras_json {where} is not numeric: {value!r}") from exc
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        return {"x": float(value[0]), "y": float(value[1]), "z": float(value[2])}
+    raise ValueError(f"cameras_json {where} must be {{x,y,z}} or [x,y,z], got {value!r}")
+
+
+def _normalise_camera_info(ci: dict) -> dict:
+    """Liberal camera_info normalisation (position/target dicts or eye/target lists)."""
+    if not isinstance(ci, dict):
+        raise ValueError(f"cameras_json camera entries must be dicts, got {type(ci).__name__}")
+    pos = ci.get("position", ci.get("eye"))
+    tgt = ci.get("target", ci.get("look_at"))
+    if pos is None or tgt is None:
+        raise ValueError("cameras_json camera entry needs position+target (or eye+target)")
+    out = {
+        "position": _camera_xyz(pos, "position"),
+        "target": _camera_xyz(tgt, "target"),
+        "fov": float(ci.get("fov", 35.0) or 35.0),
+        "zoom": float(ci.get("zoom", 1.0) or 1.0),
+        "cameraType": str(ci.get("cameraType", "perspective") or "perspective"),
+    }
+    q = ci.get("quaternion")
+    if isinstance(q, dict):
+        out["quaternion"] = {"w": float(q.get("w", 1.0)), "x": float(q.get("x", 0.0)),
+                             "y": float(q.get("y", 0.0)), "z": float(q.get("z", 0.0))}
+    if "useCustomUp" in ci:
+        out["useCustomUp"] = bool(ci["useCustomUp"])
+    return out
+
+
+def _camera_entries_from_data(data, default_width, default_height, depth=0):
+    if depth > 4:
+        raise ValueError("cameras_json nesting is too deep")
+    if isinstance(data, dict):
+        if "position" in data or "eye" in data:
+            ci = _normalise_camera_info(data)
+            w = data.get("width", default_width)
+            h = data.get("height", default_height)
+            return [_entry(ci, w, h, 0)]
+        for key in ("cameras", "views", "camera_info", "cameras_json"):
+            if key in data:
+                w = data.get("width", default_width)
+                h = data.get("height", default_height)
+                inner = _camera_entries_from_data(data[key], w, h, depth + 1)
+                return inner
+        raise ValueError(
+            "cameras_json dict needs a 'cameras'/'camera_info' list or a single "
+            "camera_info with position+target")
+    if isinstance(data, (list, tuple)):
+        out = []
+        for i, item in enumerate(data):
+            if not isinstance(item, dict):
+                raise ValueError(f"cameras_json entry {i} must be a dict, got {type(item).__name__}")
+            if "camera_info" in item and isinstance(item["camera_info"], dict):
+                ci = _normalise_camera_info(item["camera_info"])
+                out.append(_entry(ci, item.get("width", default_width),
+                                  item.get("height", default_height), i))
+            elif "position" in item or "eye" in item:
+                # could be a bare camera_info, or coverage meta with eye/target/fov
+                if "eye" in item and "position" not in item:
+                    fov = float(item.get("fov", 35.0) or 35.0)
+                    ci = look_at_camera_info(item["eye"], item["target"], fov,
+                                             float(item.get("zoom", 1.0) or 1.0),
+                                             str(item.get("cameraType", "perspective")))
+                else:
+                    ci = _normalise_camera_info(item)
+                out.append(_entry(ci, item.get("width", default_width),
+                                  item.get("height", default_height), i))
+            else:
+                raise ValueError(
+                    f"cameras_json entry {i} needs 'camera_info' or position/target "
+                    f"(or eye/target), got keys {sorted(item)}")
+        return out
+    raise ValueError(f"cameras_json must be a list or dict, got {type(data).__name__}")
+
+
+def _entry(ci, width, height, index):
+    if width is None or height is None:
+        raise ValueError(
+            f"cameras_json entry {index} has no width/height and no image size was "
+            "supplied to infer them from")
+    return {"camera_info": ci, "width": int(width), "height": int(height)}
+
+
+def parse_cameras_json(cameras_json, default_width: int | None = None,
+                       default_height: int | None = None):
+    """Parse the cameras_json string into ``[{camera_info,width,height}]``.
+
+    Accepts (liberally):
+    * the Region Views output: a list of ``{camera_info, width, height}``;
+    * a bare list of camera_info dicts;
+    * coverage_json: ``{"camera_info": [{eye,target,fov}, ...], ...}`` with the
+      image size supplied as ``default_width``/``default_height``;
+    * a single camera_info dict, or ``{"cameras": [...]}``.
+    """
+    if isinstance(cameras_json, str):
+        text = cameras_json.strip()
+        if not text:
+            raise ValueError("cameras_json is empty; wire the Region Views cameras_json output")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"cameras_json is not valid JSON: {exc}") from exc
+    else:
+        data = cameras_json
+    entries = _camera_entries_from_data(data, default_width, default_height)
+    if not entries:
+        raise ValueError("cameras_json contains no cameras")
+    return entries
 
 
 # --------------------------------------------------------------------------- buffers
@@ -481,10 +748,10 @@ def pad_sh(sh: torch.Tensor, k: int) -> torch.Tensor:
 def make_splat(positions, scales, rotations, opacities, sh, template):
     """Build a B=1 SPLAT of the same class as ``template`` (duck-typed).
 
-    ``template`` supplies the type only (``Types.SPLAT``); the module never
-    imports ComfyUI itself.
+    ``template`` is a SPLAT instance and supplies the type only; the module
+    never imports ComfyUI itself.
     """
-    t = template
+    t = template if isinstance(template, type) else type(template)
     pos = torch.as_tensor(positions)
     scl = torch.as_tensor(scales)
     rot = torch.as_tensor(rotations)
@@ -553,3 +820,397 @@ def overlay_composite(view_rgb, red_rgb, red_threshold: float = 0.15,
     m = red.max(dim=-1).values > float(red_threshold)
     out[m] = float(red_weight) * red[m] + (1.0 - float(red_weight)) * out[m]
     return out.clamp(0, 1)
+
+
+# --------------------------------------------------------------------------- P1 bake
+def cull_to_view(positions, camera_info, width: int, height: int,
+                 margin_px: int | None = None, device=None):
+    """Indices of splats whose centre is inside the frame plus a kernel margin.
+
+    Workaround for a rasterizer limitation: ``_render_gaussian`` slabs the
+    whole splat set by depth and stops after two slabs whose front contribution
+    is entirely off-screen. For close-up cameras the nearest surface can be
+    outside the narrow frame, which blanks the render. Culling to the frustum
+    (plus the maximum kernel radius, so edge footprints survive) makes close
+    views correct and is also faster. ``margin_px`` defaults to half the short
+    side, comfortably above the renderer's kernel cap (min(W,H)//16).
+    """
+    w, h = int(width), int(height)
+    m = int(margin_px) if margin_px is not None else max(96, min(w, h) // 2)
+    proj = project_points(positions, camera_info, w, h, device)
+    keep = ((proj["z"] > 1e-2) & (proj["u"] >= -m) & (proj["u"] < w + m)
+            & (proj["v"] >= -m) & (proj["v"] < h + m))
+    return torch.nonzero(keep, as_tuple=False).flatten()
+
+
+def bilinear_sample(image, u, v):
+    """Bilinear sample an (H,W,3) image at continuous pixel coords (u=x, v=y).
+
+    The renderer's pixel centres are at integer coordinates, so u=12.0 is the
+    centre of pixel 12. Out-of-range coords clamp to the border (callers use the
+    projection's ``valid`` mask for correctness).
+    """
+    img = (image if torch.is_tensor(image)
+           else torch.as_tensor(image, dtype=torch.float32)).to(dtype=torch.float32)
+    h, w = int(img.shape[0]), int(img.shape[1])
+    u = torch.as_tensor(u, dtype=torch.float32, device=img.device).reshape(-1)
+    v = torch.as_tensor(v, dtype=torch.float32, device=img.device).reshape(-1)
+    x0 = torch.floor(u).long()
+    y0 = torch.floor(v).long()
+    fx = (u - x0.to(u.dtype))[:, None]
+    fy = (v - y0.to(v.dtype))[:, None]
+    x0c, x1c = x0.clamp(0, w - 1), (x0 + 1).clamp(0, w - 1)
+    y0c, y1c = y0.clamp(0, h - 1), (y0 + 1).clamp(0, h - 1)
+    p00, p10 = img[y0c, x0c], img[y0c, x1c]
+    p01, p11 = img[y1c, x0c], img[y1c, x1c]
+    return ((p00 * (1 - fx) + p10 * fx) * (1 - fy)
+            + (p01 * (1 - fx) + p11 * fx) * fy)
+
+
+def bake_view_colors(positions, entries, images, depth_positions, device=None,
+                     normals=None, tol=0.01):
+    """Vectorized multi-view colour bake for a set of gaussians.
+
+    For every camera: project ``positions`` with the P0 projection, build a
+    front depth buffer from ``depth_positions`` (usually region+remainder, so
+    the hole's removed shell does not block the region), keep samples with
+    ``z <= front_depth + tol``, bilinear-sample the target image, and weight by
+    the per-point facing times inverse depth.
+
+    Facing uses ``|normal . view_dir|``. PCA normals have an arbitrary sign and
+    closed assets have inward-facing interior walls, so a signed dot would drop
+    the chest interior from a whole-model bake; visibility is already enforced
+    by the depth test. A small floor keeps grazing-but-visible splats sampled.
+
+    Returns a dict with the weighted mean display RGB (weighted mean of linear
+    samples, re-encoded), sample counts, the raw weighted sums (for PSNR-style
+    residuals) and per-camera stats.
+    """
+    dev = torch.device(device) if device is not None else (
+        positions.device if torch.is_tensor(positions) else torch.device("cpu"))
+    pos = torch.as_tensor(positions, dtype=torch.float32, device=dev)
+    dep_pos = torch.as_tensor(depth_positions, dtype=torch.float32, device=dev)
+    nrm = None if normals is None else torch.as_tensor(
+        normals, dtype=torch.float32, device=dev).reshape(-1, 3)
+    n = int(pos.shape[0])
+    sum_w = torch.zeros(n, device=dev, dtype=torch.float32)
+    sum_rgb = torch.zeros(n, 3, device=dev, dtype=torch.float32)
+    sum_rgb2 = torch.zeros(n, 3, device=dev, dtype=torch.float32)
+    sum_rgb_lin = torch.zeros(n, 3, device=dev, dtype=torch.float32)
+    counts = torch.zeros(n, device=dev, dtype=torch.long)
+    per_camera = []
+    tol = float(tol)
+
+    for i, entry in enumerate(entries):
+        ci = entry["camera_info"]
+        w, h = int(entry["width"]), int(entry["height"])
+        img = torch.as_tensor(images[i], dtype=torch.float32, device=dev)
+        if tuple(img.shape[:2]) != (h, w):
+            raise ValueError(
+                f"image {i} is {img.shape[1]}x{img.shape[0]} but its camera entry is {w}x{h}")
+        bufs = centre_buffers(dep_pos, ci, w, h, device=dev, propagate_px=2)
+        proj = project_points(pos, ci, w, h, device=dev)
+        px, py = proj["px"], proj["py"]
+        front = bufs["depth_near"][py, px]
+        vis = proj["valid"] & (proj["z"] <= front + tol)
+        rgb = bilinear_sample(img, proj["u"], proj["v"])
+        if nrm is not None:
+            eye = proj["basis"]["eye"]
+            direction = eye[None, :] - pos
+            direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            facing = (nrm * direction).sum(-1).abs().clamp_min(0.02)
+        else:
+            facing = torch.ones(n, device=dev, dtype=torch.float32)
+        wgt = facing * (1.0 / proj["z"].clamp_min(1e-4)) * vis.to(torch.float32)
+        sum_w += wgt
+        sum_rgb += wgt[:, None] * rgb
+        sum_rgb2 += wgt[:, None] * rgb * rgb
+        sum_rgb_lin += wgt[:, None] * srgb_to_linear(rgb)
+        counts += (wgt > 0).to(torch.long)
+        per_camera.append({
+            "index": i,
+            "in_front": int(vis.sum()),
+            "sampled": int((wgt > 0).sum()),
+            "sampled_fraction": float((wgt > 0).float().mean()) if n else 0.0,
+        })
+    mean_lin = sum_rgb_lin / sum_w.clamp_min(EPS)[:, None]
+    mean_rgb = linear_to_srgb(mean_lin.clamp(0.0, 1.0))
+    return {
+        "rgb": mean_rgb, "mean_linear": mean_lin, "sum_w": sum_w,
+        "sum_rgb": sum_rgb, "sum_rgb2": sum_rgb2,
+        "counts": counts, "per_camera": per_camera, "n": n,
+        "sampled": int((counts > 0).sum()),
+        "sampled_fraction": float((counts > 0).float().mean()) if n else 0.0,
+    }
+
+
+def psnr_from_sums(target_rgb, bake, mask=None) -> float:
+    """PSNR (dB) of a constant per-gaussian colour against the baked samples."""
+    sw, srgb, srgb2 = bake["sum_w"], bake["sum_rgb"], bake["sum_rgb2"]
+    if mask is not None:
+        m = torch.as_tensor(mask, device=sw.device, dtype=torch.bool)
+        sw, srgb, srgb2 = sw[m], srgb[m], srgb2[m]
+        target_rgb = target_rgb[m]
+    num = (target_rgb.square() * sw[:, None] - 2.0 * target_rgb * srgb + srgb2).sum()
+    den = 3.0 * sw.sum()
+    if float(den) <= 0.0:
+        return float("nan")
+    mse = float(num / den)
+    if mse <= 1e-12:
+        return 99.0
+    return float(10.0 * math.log10(1.0 / mse))
+
+
+def feather_alpha(points, others, feather_world: float):
+    """smoothstep(dist / feather_world) from each point to the nearest other.
+
+    Returns 1 where there is nothing to feather against (empty ``others`` or a
+    zero feather width).
+    """
+    pts = np.asarray(points, np.float64).reshape(-1, 3)
+    oth = np.asarray(others, np.float64).reshape(-1, 3)
+    if len(pts) == 0:
+        return np.zeros(0, np.float32)
+    if len(oth) == 0 or float(feather_world) <= 0.0:
+        return np.ones(len(pts), np.float32)
+    d, _ = cKDTree(oth).query(pts, k=1, workers=-1)
+    t = np.clip(d / float(feather_world), 0.0, 1.0).astype(np.float32)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def knn_mean(values, points, k: int = 12):
+    """k-nearest-neighbour mean of a scalar field over points (geometric low-pass)."""
+    vals = (values.detach().cpu().numpy() if torch.is_tensor(values)
+            else np.asarray(values))
+    vals = vals.reshape(-1).astype(np.float64)
+    pts = np.asarray(points, np.float64).reshape(-1, 3)
+    n = len(vals)
+    if n == 0:
+        return np.zeros(0, np.float32)
+    if pts.shape[0] != n:
+        raise ValueError(f"knn_mean: {n} values but {pts.shape[0]} points")
+    kk = int(min(max(2, int(k)), n))
+    if kk < 2:
+        return vals.astype(np.float32)
+    tree = cKDTree(pts)
+    _, idx = tree.query(pts, k=kk, workers=-1)
+    return vals[idx].mean(1).astype(np.float32)
+
+
+def preserve_luminance(old_rgb, new_rgb, points, k: int = 12,
+                       max_clamp_fraction: float = 0.05):
+    """Frequency-split lighting transfer from old colours onto new colours.
+
+    ``new_lum_final = highpass(new_lum) + lowpass(old_lum)`` in linear light,
+    with chroma taken from ``new_rgb``. If the per-point rescale would clamp for
+    more than ``max_clamp_fraction`` of the region, fall back to matching the
+    mean luminance and report it (never silently explode).
+    """
+    if not torch.is_tensor(old_rgb):
+        old_rgb = torch.as_tensor(old_rgb, dtype=torch.float32)
+    if not torch.is_tensor(new_rgb):
+        new_rgb = torch.as_tensor(new_rgb, dtype=torch.float32, device=old_rgb.device)
+    else:
+        new_rgb = new_rgb.to(old_rgb.device)
+    old_lin = srgb_to_linear(old_rgb.clamp(0.0, 1.0))
+    new_lin = srgb_to_linear(new_rgb.clamp(0.0, 1.0))
+    old_lum = luminance(old_lin)
+    new_lum = luminance(new_lin)
+    lp_old = torch.as_tensor(knn_mean(old_lum, points, k), device=old_rgb.device)
+    lp_new = torch.as_tensor(knn_mean(new_lum, points, k), device=old_rgb.device)
+    target = new_lum - lp_new + lp_old
+    ratio = target / new_lum.clamp_min(1e-4)
+    clamped = (ratio < 0.05) | (ratio > 20.0) | ~torch.isfinite(ratio)
+    clamp_fraction = float(clamped.to(torch.float32).mean())
+    mean_old = float(old_lum.mean())
+    mean_new = float(new_lum.mean())
+    fallback = (clamp_fraction > float(max_clamp_fraction)
+                or mean_new < 1e-4 or not math.isfinite(mean_new))
+    if fallback:
+        target = new_lum * (mean_old / max(mean_new, 1e-4))
+        mode = "mean_match_fallback"
+    else:
+        mode = "frequency_split"
+    scale = (target / new_lum.clamp_min(1e-4)).clamp(0.05, 20.0)
+    out = linear_to_srgb((new_lin * scale[:, None]).clamp(0.0, 1.0))
+    info = {
+        "mode": mode,
+        "lowpass_k": int(min(max(2, int(k)), max(len(old_lum), 2))),
+        "clamped_fraction": clamp_fraction,
+        "mean_lum_old": mean_old,
+        "mean_lum_new": mean_new,
+        "mean_lum_final": float(luminance(srgb_to_linear(out)).mean()),
+    }
+    return out, info
+
+
+def max_projected_radius(positions, scales, entries, device=None):
+    """Max over cameras of the projected Gaussian radius (px): f*max(scale)/z."""
+    dev = torch.device(device) if device is not None else (
+        positions.device if torch.is_tensor(positions) else torch.device("cpu"))
+    pos = torch.as_tensor(positions, dtype=torch.float32, device=dev)
+    smax = torch.as_tensor(scales, dtype=torch.float32, device=dev).max(-1).values
+    rmax = torch.zeros(pos.shape[0], device=dev, dtype=torch.float32)
+    for entry in entries:
+        proj = project_points(pos, entry["camera_info"], entry["width"],
+                              entry["height"], device=dev)
+        r = proj["focal"] * smax / proj["z"].clamp_min(1e-6)
+        r = torch.where(proj["valid"], r, torch.zeros_like(r))
+        rmax = torch.maximum(rmax, r)
+    return rmax
+
+
+def split_parents(positions, scales, rotations, opacities, sh, max_r_px,
+                  target_px: float = 3.0, max_children: int = 8,
+                  opacity_mode: str = "preserve"):
+    """Texel-split every gaussian into a cube grid of children.
+
+    ``k = clamp(ceil((r_px/target_px)^2), 1, max_children)`` picks the grid
+    ``m^3`` with ``m = ceil(cbrt(k))`` (m in 1..3, so 1/8/27 children; other
+    ``max_children`` values use the largest cube that fits). Children sit on
+    the parent's local covariance axes, spanning the parent's +-1 sigma box,
+    with ``scale/m`` and the same rotation/SH.
+
+    ``opacity_mode``:
+    * ``"preserve"`` (default): ``1-(1-a)^(1/n)`` so the n children composite
+      back to the parent's alpha. With TripoSplat's median opacity 0.977 the
+      spec's ``a/n`` would drop 4 overlapping children to alpha 0.41 and
+      regress the rendered PSNR; for small alpha both agree to first order.
+    * ``"divide"``: the literal ``a / child_count`` from the P1 spec.
+    """
+    pos = torch.as_tensor(positions, dtype=torch.float32)
+    scl = torch.as_tensor(scales, dtype=torch.float32, device=pos.device)
+    rot = torch.as_tensor(rotations, dtype=torch.float32, device=pos.device)
+    op = torch.as_tensor(opacities, dtype=torch.float32, device=pos.device)
+    if op.ndim == 1:
+        op = op[:, None]
+    sh_t = torch.as_tensor(sh, dtype=torch.float32, device=pos.device)
+    r = torch.as_tensor(max_r_px, dtype=torch.float32, device=pos.device).reshape(-1)
+    n = int(pos.shape[0])
+    if r.numel() != n:
+        raise ValueError(f"split_parents: {n} gaussians but {r.numel()} radii")
+    max_m = 1
+    while (max_m + 1) ** 3 <= int(max_children):
+        max_m += 1
+    max_m = max(1, min(3, max_m))
+    k = torch.ceil((r / max(float(target_px), 1e-3)) ** 2).clamp(1, int(max_children))
+    m = torch.ceil(torch.pow(k.to(torch.float64), 1.0 / 3.0)).to(torch.long)
+    m = m.clamp(1, max_m)
+
+    out = {"positions": [], "scales": [], "rotations": [], "opacities": [],
+           "sh": [], "parent": [], "grid": []}
+    for mm in range(1, max_m + 1):
+        idx = torch.nonzero(m == mm, as_tuple=False).flatten()
+        if idx.numel() == 0:
+            continue
+        if mm == 1:
+            out["positions"].append(pos[idx])
+            out["scales"].append(scl[idx])
+            out["rotations"].append(rot[idx])
+            out["opacities"].append(op[idx])
+            out["sh"].append(sh_t[idx])
+            out["parent"].append(idx)
+            out["grid"].append(torch.ones(idx.numel(), device=pos.device, dtype=torch.long))
+            continue
+        gp = idx.numel()
+        R = quat_to_mat(rot[idx])                                  # (Ng,3,3)
+        p = pos[idx]
+        s = scl[idx]
+        # grid coords in [-1+1/m, 1-1/m] * sigma: the m children tile +-1 sigma
+        g = ((torch.arange(mm, device=pos.device, dtype=torch.float32) + 0.5)
+             / mm - 0.5) * 2.0
+        gx, gy, gz = torch.meshgrid(g, g, g, indexing="ij")
+        local = torch.stack([gx, gy, gz], -1).reshape(1, mm ** 3, 3) * s[:, None, :]
+        world = p[:, None, :] + torch.einsum("nij,ncj->nci", R, local)
+        child_scale = (s / mm)[:, None, :].expand(gp, mm ** 3, 3)
+        if str(opacity_mode) == "divide":
+            child_op = (op[idx] / mm ** 3)[:, None, :].expand(gp, mm ** 3, 1)
+        else:
+            a = op[idx].clamp(1e-6, 1.0 - 1e-6)
+            op_child = 1.0 - torch.pow(1.0 - a, 1.0 / (mm ** 3))
+            child_op = op_child[:, None, :].expand(gp, mm ** 3, 1)
+        child_rot = rot[idx][:, None, :].expand(gp, mm ** 3, 4)
+        child_sh = sh_t[idx][:, None, :, :].expand(gp, mm ** 3, sh_t.shape[1], 3)
+        out["positions"].append(world.reshape(-1, 3))
+        out["scales"].append(child_scale.reshape(-1, 3))
+        out["rotations"].append(child_rot.reshape(-1, 4))
+        out["opacities"].append(child_op.reshape(-1, 1))
+        out["sh"].append(child_sh.reshape(-1, sh_t.shape[1], 3))
+        out["parent"].append(idx[:, None].expand(gp, mm ** 3).reshape(-1))
+        out["grid"].append(torch.full((gp * mm ** 3,), mm ** 3, device=pos.device,
+                                      dtype=torch.long))
+
+    def _cat(key, shape, dtype):
+        vals = out[key]
+        if vals:
+            return torch.cat(vals, 0).to(dtype)
+        return torch.zeros(0, *shape, device=pos.device, dtype=dtype)
+
+    return {
+        "positions": _cat("positions", (3,), torch.float32),
+        "scales": _cat("scales", (3,), torch.float32),
+        "rotations": _cat("rotations", (4,), torch.float32),
+        "opacities": _cat("opacities", (1,), torch.float32),
+        "sh": _cat("sh", (sh_t.shape[1], 3), torch.float32),
+        "parent": _cat("parent", (), torch.long),
+        "grid": _cat("grid", (), torch.long),
+    }
+
+
+def hole_mask(full_alpha, remainder_alpha, dilate_px: int = 3, region_alpha=None):
+    """1 where the full splat covers a pixel but the remainder does not (the hole).
+
+    ``region_alpha`` (the removed region's own coverage) is optional and is
+    unioned in. In the P1 contract the cut leaves a shallow backing surface
+    behind the lock, so ``~remainder`` alone marks only a rim; adding the
+    removed region's footprint gives the mask that actually covers the removed
+    region. Both terms require the *full* splat to cover the pixel, so the mask
+    never extends over the background.
+
+    Dilated by ``dilate_px`` (3 px per the P1 contract) so a thin residual shell
+    at the boundary is included.
+    """
+    def _np(a):
+        if torch.is_tensor(a):
+            a = a.detach().float().cpu().numpy()
+        a = np.asarray(a, np.float32)
+        while a.ndim > 2 and a.shape[0] == 1:
+            a = a[0]
+        return a
+    fa, ra = _np(full_alpha), _np(remainder_alpha)
+    if fa.shape != ra.shape:
+        raise ValueError(f"hole_mask: alpha shapes differ ({fa.shape} vs {ra.shape})")
+    m = (fa > 0.5) & (ra < 0.5)
+    if region_alpha is not None:
+        rg = _np(region_alpha)
+        if rg.shape != fa.shape:
+            raise ValueError(f"hole_mask: region alpha shape {rg.shape} != {fa.shape}")
+        m = m | ((fa > 0.5) & (rg > 0.5))
+    if m.any() and int(dilate_px) > 0:
+        m = ndimage.binary_dilation(m, iterations=int(dilate_px))
+    return m.astype(np.float32)
+
+
+def contact_sheet(images, masks, cols: int = 3, tint=(1.0, 0.12, 0.78),
+                  outline=(0.10, 1.0, 0.30), gap: float = 0.08):
+    """3-column contact sheet with the hole mask tinted and outlined."""
+    imgs = (images if torch.is_tensor(images) else torch.as_tensor(images)).float().detach().cpu()
+    ms = (masks if torch.is_tensor(masks) else torch.as_tensor(masks)).float().detach().cpu()
+    b, h, w = int(imgs.shape[0]), int(imgs.shape[1]), int(imgs.shape[2])
+    if tuple(ms.shape[:3]) != (b, h, w):
+        raise ValueError(f"contact_sheet: {b} images {h}x{w} but masks {tuple(ms.shape)}")
+    cols = max(1, int(cols))
+    rows = int(math.ceil(b / cols))
+    canvas = torch.full((rows * h, cols * w, 3), float(gap), dtype=torch.float32)
+    tint_t = torch.tensor(tint, dtype=torch.float32)
+    out_t = torch.tensor(outline, dtype=torch.float32)
+    for i in range(b):
+        tile = imgs[i].clone()
+        m = (ms[i].detach().cpu().numpy() > 0.5)
+        if m.any():
+            tile[m] = tile[m] * 0.55 + tint_t * 0.45
+            edge = m & ~ndimage.binary_erosion(m, iterations=2)
+            tile[edge] = out_t
+        r, c = divmod(i, cols)
+        canvas[r * h:(r + 1) * h, c * w:(c + 1) * w] = tile
+    return canvas.clamp(0.0, 1.0)

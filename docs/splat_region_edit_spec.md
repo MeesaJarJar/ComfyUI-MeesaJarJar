@@ -189,14 +189,43 @@ Same projection/bake as region retexture, all gaussians.
 
 ### P2/P3
 
+#### `JarJarSplatHoleBackfill`
+Close the hole behind a replacement part with a Gaussian skin graft.
+
+Inputs:
+- `remainder` (SPLAT), `region` (SPLAT) — used to reconstruct the pre-cut full splat
+- `camera_info` (Load3DCamera), `width`, `height`
+- `mask` (MASK, optional) — full-assembly mask; defaults to the region alpha
+- `density` float 1.0 (0.5..3.0) — graft points relative to collar spacing
+- `layers` int 2 (1..4) — offset layers behind the surface
+- `feather` float 0.01
+
+Outputs: `splat`, `info`
+
+Algorithm:
+1. fit a plane/quadric to the collar ring (region boundary neighbours),
+2. build a 2D grid over the region silhouette at the local gaussian spacing,
+3. place 1-3 layers slightly behind the surface,
+4. colour each point from a **screen-space inpaint** of the pre-cut render, masked by
+   the full region alpha (OpenCV Telea or a diffusion fill). Do not sample the old
+   part or the dark iron band; fill the whole assembly mask,
+5. copy collar scale/rotation, feather opacity at the rim,
+6. merge with the remainder.
+
+The graft geometry was validated: 1,730 points fully cover a 0.2 x 0.18 hole.
+The first colour attempt copied collar colours and produced a red-black blur
+because the collar included the iron strap. Screen-space inpainting is required.
+
 #### `JarJarSplatFitPart`
 Place a generated part into a hole.
 
 Inputs:
 - `remainder`, `part` (SPLAT), `info` (STRING from Cut)
+- `camera_info` (Load3DCamera, optional) and `mask` (MASK, optional) for silhouette fit
+- `width`, `height` (INT, required when silhouette fitting)
 - `scale` float 1.0, `rot_x/y/z` float 0, `offset_x/y/z` float 0
 - `match_stats` bool true
-- `target_scale` float 0 — 0 = match hole bbox
+- `target_scale` float 0 — 0 = anchored hole fit
 
 Outputs: `splat` (merged), `part` (transformed), `info`
 
@@ -220,6 +249,24 @@ has a different aspect from the hole (a 1:9 drop handle in a 1:1 hole becomes a
 
 For prompt-driven replacement, generate `candidates` parts and pick the one with
 the best silhouette IoU. This rejects semantically wrong shapes automatically.
+
+**Anchor the scale.** IoU alone is gameable: an oversized part covers the hole
+and wins. Compute the hole extents along the tangent and up axes, set
+`s0 = min(hole_w / part_width, hole_h / part_height)`, search only
+`0.75..1.25 * s0`, and score `IoU - 0.35 * |area_ratio - 1|`. Search translation
+over ~0.25x the hole size, not the whole image.
+
+**Backfill the hole (collar skin graft).** A replacement handle does not cover
+the plate-shaped hole left by the old one; the interior shows through as a dark
+blob. Before attaching the part:
+
+1. fit a local plane/quadric to the collar ring,
+2. sample a grid over the hole at the local gaussian spacing,
+3. copy the nearest collar gaussian's colour, normal and scale,
+4. place the graft slightly behind the part and feather its opacity at the rim.
+
+This is a Gaussian-native patch, not a mesh. Add `backfill` (bool) and
+`backfill_layers` (1-3) to Fit Part; the graft is only visible around the part.
 
 
 #### `JarJarSplatLocalFit`
@@ -329,3 +376,62 @@ and candidate parts should be ranked by silhouette IoU against the hole mask.
 
 **Server gotcha.** A background ComfyUI started with a 600 s shell timeout is
 killed mid-run. Use a 24 h timeout for long generative tests.
+
+### 2026-11-29 — differentiable local fit prototype
+
+Vendored `_render_gaussian` via `inspect.getsource` + 22 exact replacements,
+exec'd against a copy of the module namespace. Core untouched. Forward parity
+at 512 px: **3.9e-7 max abs diff** on 262k splats (core run-to-run noise is
+4e-7). Gradients finite for xyz/scale/opacity/rgb after:
+`_linear_to_srgb` clamp_min(1e-12), `trans.mul_` out-of-place, and per-slab
+`zero_()` -> fresh zeros. A subtle one: rewriting `x.addcmul_(a,b)` as
+`x + a*b` breaks forward parity (PSNR 63 dB) because `musimu - dsimu^2/dsid` is
+a 1e6-magnitude cancellation; out-of-place `torch.addcmul` restores it.
+
+Local fit on the front lock (5,819 splats, 512 px, 120 steps, Adam cosine,
+L1+0.05(1-SSIM)):
+
+| variant | fit view | masked | held-out +12 deg | s/step | peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| damaged | 27.47 dB | 23.79 | 27.40 | - | - |
+| fit 512/120 | 46.5-46.7 | 42.8 | **35.8** | 0.054 | 1.59 GB |
+| fit 512/240 | 48.65 | 44.94 | 35.75 | 0.055 | 1.58 GB |
+| fit 256/60 | 44.94 | 41.72 | 35.72 | 0.020 | 0.79 GB |
+| + anchor 2.0 | 45.97 | 42.25 | **36.33** | 0.054 | 1.58 GB |
+
+**Per-splat parameters do not converge.** Position error grew 3.2% -> 4.7% of
+the region radius; per-splat colour error stayed 0.0199. With ~15 splats per
+pixel, the composite averages errors away, so the optimiser repairs the image
+by rearranging geometry ("splat soup"). 240 steps adds +1.9 dB at the fit view
+and **0** at the held-out view: pure overfit. Honest use: 100-150 steps,
+3-8k splats, light anchor ~2.0, float64 exponent for sub-pixel gradients,
+optimise colour through sigmoid, and report **held-out** PSNR.
+
+### 2026-11-29 — silhouette attachment prototype
+
+- Bbox scaling collapsed the 1:9 vertical handle to a 6 px sliver; switched to
+  scale anchored on the hole extents + area penalty.
+- First placement offset used the part's world-X (length) instead of its
+  surface-normal axis, shoving it half a length into the chest. Use
+  `dmin = (P @ n).min(); P = P + hole_center - n * dmin`.
+- Even with a correct fit, the plate-shaped hole remains visible around the new
+  bail handle as a dark blob. Backfill is required (see collar skin graft).
+
+### 2026-11-29 — collar skin graft experiments
+
+- 1,730-1,992 graft points on a 4 mm grid fully cover a 0.2 x 0.18 hole; the
+  graft-only render is a solid patch, so the geometry works.
+- Colour is the hard part. Copying collar colours produced a red-black blur
+  (collar includes the iron strap). `cv2.inpaint` and same-row wood sampling
+  also stayed dark (mean RGB 0.146/0.120/0.104) because the hole straddles a
+  dark iron band and shadowed wood.
+- The plate is a separate material from the brass loop: with
+  `color_affinity=0.18` the selection was the loop only and the old plate
+  remained; `color_affinity=0` selects the full assembly.
+- Conclusion: backfill geometry is Gaussian-native and solved; backfill
+  appearance must come from a **generative inpaint of the hole image** supplied
+  to the node, not from a heuristic. Add `image` (optional) to
+  `JarJarSplatHoleBackfill`: when present, sample graft colours from it; when
+  absent, fall back to screen-space nearest/inpaint and say so in stats.
+
+
