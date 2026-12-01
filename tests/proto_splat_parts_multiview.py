@@ -30,7 +30,15 @@ from comfy_extras.nodes_gaussian_splat import (  # noqa: E402
 )
 import splat_region_core as C  # noqa: E402
 
-CHEST = os.path.join(COMFY, "output", "3d", "ComfyUI_TripoSplat_00001_.ply")
+def _asset(name):
+    for d in ("output", "output254"):
+        p = os.path.join(COMFY, d, "3d", name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(COMFY, "output", "3d", name)
+
+
+CHEST = os.environ.get("CHEST") or _asset("ComfyUI_TripoSplat_00001_.ply")
 SAM_CKPT = os.path.join(COMFY, "models", "sams", "sam_vit_b_01ec64.pth")
 OUT = os.path.join(COMFY, "output", "splat_parts",
                    "multiview" + ("_" + os.environ["RUN"] if os.environ.get("RUN") else ""))
@@ -45,7 +53,10 @@ MAX_PER_VIEW = int(os.environ.get("MAX_PER_VIEW", "10"))
 NMS_IOU = 0.55
 MERGE_IOU = float(os.environ.get("MERGE_IOU", "0.45"))
 MIN_PART_PTS = int(os.environ.get("MIN_PART_PTS", "800"))
-GROW_PX = int(os.environ.get("GROW_PX", "48"))
+GROW_PX = int(os.environ.get("GROW_PX", "0"))
+SMOOTH = int(os.environ.get("SMOOTH", "1"))
+SMOOTH_K = int(os.environ.get("SMOOTH_K", "12"))
+SMOOTH_ITERS = int(os.environ.get("SMOOTH_ITERS", "2"))
 VIEWS = (0, 60, 120, 180, 240, 300)
 C0 = 0.28209479177387814
 BG = (0.12, 0.12, 0.13)
@@ -72,9 +83,21 @@ def load(p):
     return t(xyz), t(scl), t(rot), t(op), t(sh)
 
 
-def camera(yaw_deg, center, radius):
+def _views_from_env():
+    raw = os.environ.get("VIEWS")
+    if raw:
+        return tuple((float(a), float(e)) for a, e in
+                     (p.split(":") for p in raw.split(",") if p.strip()))
+    return ((0, 10), (60, 10), (120, 10), (180, 10), (240, 10), (300, 10),
+            (120, 55), (300, 55), (0, -35), (180, -35))
+
+
+VIEWS = _views_from_env()
+
+
+def camera(yaw_deg, elev_deg, center, radius):
     y = math.radians(yaw_deg)
-    el = math.radians(ELEV)
+    el = math.radians(elev_deg)
     off = torch.tensor(
         [math.sin(y) * math.cos(el), math.sin(el), math.cos(y) * math.cos(el)],
         device=dev) * radius
@@ -189,6 +212,28 @@ def components(ids, pts_np, min_pts, k=8, mult=3.0):
     return out
 
 
+def smooth_labels(labels, pts_np, k=8, self_weight=3):
+    """Mode-filter labels over the 3D kNN graph (self votes count extra).
+
+    Multi-view lifts put slightly different gaussians on each side of a part
+    boundary; the mode filter removes that per-gaussian speckle while the
+    self-weight keeps thin parts (straps, rivets) from being eaten.
+    """
+    from scipy.spatial import cKDTree
+    n = len(labels)
+    tree = cKDTree(pts_np)
+    _, j = tree.query(pts_np, k=min(k + 1, n))
+    nb = labels[j[:, 1:]] if j.shape[1] > 1 else labels[:, None]
+    votes = np.concatenate(
+        [np.repeat(labels[:, None], self_weight, 1), nb], axis=1)
+    m = int(labels.max()) + 1
+    counts = np.zeros((n, m), np.uint8)
+    rows = np.arange(n)
+    for c in range(votes.shape[1]):
+        counts[rows, votes[:, c]] += 1
+    return counts.argmax(1).astype(labels.dtype)
+
+
 def main():
     t0 = time.time()
     pos, scl, rot, op, sh = load(CHEST)
@@ -218,13 +263,14 @@ def main():
         return [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
 
     views, proposals, whole_props = [], [], []
-    for az in VIEWS:
+    for az, el in VIEWS:
+        tag = f"a{int(round(az)):03d}_e{int(round(el)):+03d}"
         t = time.time()
-        cam = camera(az, center, radius)
+        cam = camera(az, el, center, radius)
         img, alpha = render_a(pos, scl, rot, op, sh, cam)
         u8 = (img.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
-        Image.fromarray(u8).save(os.path.join(OUT, f"view_{az:03d}.png"))
-        cache = os.path.join(mask_dir, f"masks_{az:03d}.npy")
+        Image.fromarray(u8).save(os.path.join(OUT, f"view_{tag}.png"))
+        cache = os.path.join(mask_dir, f"masks_{tag}.npy")
         if reuse and os.path.exists(cache):
             raw = [m > 0.5 for m in np.load(cache)]
         else:
@@ -249,19 +295,19 @@ def main():
             if len(ids) < 32:
                 continue
             prop = {
-                "view": az, "mask": mi, "ids": ids, "area": int(m["area"]),
-                "bbox": [int(v) for v in m["bbox"]], "cam": cam,
-                "iou": float(m["predicted_iou"]),
+                "view": az, "elev": el, "tag": tag, "mask": mi, "ids": ids,
+                "area": int(m["area"]), "bbox": [int(v) for v in m["bbox"]],
+                "cam": cam, "iou": float(m["predicted_iou"]),
             }
             if len(ids) > 0.30 * n:
                 whole_props.append(prop)
             else:
                 proposals.append(prop)
-        views.append({"az": az, "kept": len(kept), "added_px": added,
-                      "lifted": sum(1 for p in proposals if p["view"] == az),
-                      "whole": sum(1 for p in whole_props if p["view"] == az)})
-        log(f"view {az:3d}: {len(kept)} masks (+{added} px), "
-            f"{sum(1 for p in proposals if p['view'] == az)} lifted, "
+        views.append({"az": az, "elev": el, "kept": len(kept), "added_px": added,
+                      "lifted": sum(1 for p in proposals if p["tag"] == tag),
+                      "whole": sum(1 for p in whole_props if p["tag"] == tag)})
+        log(f"view a{int(round(az)):03d} e{int(round(el)):+03d}: {len(kept)} masks "
+            f"(+{added} px), {sum(1 for p in proposals if p['tag'] == tag)} lifted, "
             f"{len(whole_props)} whole, {time.time() - t:.1f}s")
 
     # ---- fuse proposals that cover the same surface
@@ -323,7 +369,8 @@ def main():
         source[take] = 1
         assigned[take] = True
         src = proposals[c["best"]]
-        parts.append({"ids": take, "view": src["view"], "cam": src["cam"],
+        parts.append({"ids": take, "view": src["view"], "elev": src["elev"],
+                      "cam": src["cam"],
                       "area": c["area"], "bbox": c["bbox"], "views": c["views"],
                       "mask_index": src["mask"], "kind": "mask"})
     log(f"phase 1: {len(parts)} mask parts, labeled {100.0 * assigned.sum() / n:.1f}%")
@@ -342,7 +389,8 @@ def main():
             source[patch] = 2
             assigned[patch] = True
             n_sil += 1
-            parts.append({"ids": patch, "view": w["view"], "cam": w["cam"],
+            parts.append({"ids": patch, "view": w["view"], "elev": w["elev"],
+                          "cam": w["cam"],
                           "area": w["area"], "bbox": w["bbox"], "views": [w["view"]],
                           "mask_index": w["mask"], "kind": "silhouette"})
     log(f"phase 2: {n_sil} visible-surface patches, "
@@ -367,6 +415,19 @@ def main():
         f"mask {100.0 * prov['mask'] / n:.1f}% + "
         f"silhouette {100.0 * prov['silhouette'] / n:.1f}% + "
         f"nearest {100.0 * prov['nearest'] / n:.1f}%")
+
+    # ---- boundary cleanup: 3D mode filter, then drop empty parts
+    if SMOOTH:
+        before = labels.copy()
+        for _ in range(max(SMOOTH_ITERS, 1)):
+            labels = smooth_labels(labels, pos_np, k=SMOOTH_K)
+        moved = int((labels != before).sum())
+        keep = [i for i in range(len(parts)) if int((labels == i).sum()) > 0]
+        remap = np.full(len(parts), -1, np.int64)
+        remap[keep] = np.arange(len(keep))
+        labels = remap[labels]
+        parts = [parts[i] for i in keep]
+        log(f"smooth: {moved:,} labels changed, {len(parts)} parts kept")
 
     # ---- part PLYs + atlas
     cols = palette(max(len(parts), 1))
@@ -397,6 +458,7 @@ def main():
         part_rows.append({"part": f"part_{out_i:02d}", "count": int(len(ids)),
                           "kind": spec["kind"],
                           "views": spec["views"], "source_view": spec["view"],
+                          "source_elev": spec["elev"],
                           "mask_index": spec["mask_index"],
                           "mask_px": spec["area"], "path": path})
     if len(base):
@@ -422,9 +484,10 @@ def main():
         Image.fromarray((img.clamp(0, 1).cpu().numpy() * 255).astype("uint8")).save(
             os.path.join(OUT, name))
 
-    front = camera(0, center, radius)
-    color_map(camera(120, center, radius), "color_120.png")
-    color_map(camera(180, center, radius), "color_180.png")
+    front = camera(0, 10, center, radius)
+    color_map(camera(120, 10, center, radius), "color_120.png")
+    color_map(camera(180, 10, center, radius), "color_180.png")
+    color_map(camera(120, 55, center, radius), "color_top.png")
 
     sh2 = sh.clone()
     for out_i in range(len(parts)):
@@ -444,11 +507,20 @@ def main():
     Image.fromarray((comp_img.clamp(0, 1).cpu().numpy() * 255).astype("uint8")).save(
         os.path.join(OUT, "composite_front.png"))
 
-    # ---- contact sheet of the six views
-    sheet = Image.new("RGB", (3 * 384, 2 * 384), (10, 11, 13))
-    for i, az in enumerate(VIEWS):
-        im = Image.open(os.path.join(OUT, f"view_{az:03d}.png")).resize((384, 384), Image.LANCZOS)
-        sheet.paste(im, ((i % 3) * 384, (i // 3) * 384))
+    # ---- contact sheet of the views
+    cols_v = 5
+    cell = 320
+    rows_v = (len(VIEWS) + cols_v - 1) // cols_v
+    sheet = Image.new("RGB", (cols_v * cell, rows_v * cell), (10, 11, 13))
+    for i, (az, el) in enumerate(VIEWS):
+        tag = f"a{int(round(az)):03d}_e{int(round(el)):+03d}"
+        im = Image.open(os.path.join(OUT, f"view_{tag}.png")).resize(
+            (cell, cell), Image.LANCZOS)
+        sheet.paste(im, ((i % cols_v) * cell, (i // cols_v) * cell))
+        ImageDraw.Draw(sheet).text(
+            ((i % cols_v) * cell + 6, (i // cols_v) * cell + 6),
+            f"a{int(round(az))} e{int(round(el)):+d}", fill=(255, 235, 160),
+            font=font(14))
     sheet.save(os.path.join(OUT, "views.png"))
 
     payload = {
@@ -461,6 +533,7 @@ def main():
         "clusters": len(clusters), "merges": merged,
         "psnr": round(psnr, 2), "views": views,
         "merge_iou": MERGE_IOU, "min_part_pts": MIN_PART_PTS, "grow_px": GROW_PX,
+        "smooth": bool(SMOOTH),
         "part_rows": part_rows,
         "seconds": round(time.time() - t0, 1),
     }

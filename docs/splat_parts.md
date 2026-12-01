@@ -16,79 +16,100 @@ regenerated, or replaced independently, then recomposed and compared.
 
 The front-view split only labels what one camera sees: 11 parts covering 28.8%
 of the gaussians, with the other 71.2% in the base layer. Orbit renders show a
-coherent back, sides, lid exterior and hinges (TripoSplat synthesizes them from
-the single input image), so the base is mostly **unseen surface**, not hidden
-geometry.
+coherent back, sides, lid exterior, interior and underside (TripoSplat
+synthesizes them from the single input image), so the base is mostly **unseen
+surface**, not hidden geometry.
 
 Approach:
 
 ```text
-6 orbit views (az 0,60,120,180,240,300; elev 10, fov 45, d = 1.15 * bbox diag)
+10 views: az 0/60/120/180/240/300 at elev 10,
+          az 120/300 at elev 55 (top), az 0/180 at elev -35 (underside)
   -> SAM automatic masks per view (32 points/side, <= 16 masks after NMS)
   -> lift each mask to 3D on that view's front depth surface
   -> fuse proposals with 3D IoU >= 0.2 (size-capped union-find)
   -> phase 1: smallest-cluster-first partition, min 800 gaussians
   -> phase 2: whole-object masks, remainder only, split into 3D connected patches
   -> phase 3: anything never seen inherits its nearest labeled gaussian
+  -> boundary cleanup: 3D label mode filter (k=12, 2 passes, self-weight 3)
 ```
 
-![Six orbit views](splat_parts_multiview_views.png)
+![Ten coverage views](splat_parts_multiview_views.png)
 
-![Multi-view part atlas, parts 0-31 (63 parts total)](splat_parts_multiview_atlas_a.png)
+![Multi-view part atlas, parts 0-31 (67 parts total)](splat_parts_multiview_atlas_a.png)
 
-![Multi-view part atlas, parts 32-62](splat_parts_multiview_atlas_b.png)
+![Multi-view part atlas, parts 32-66](splat_parts_multiview_atlas_b.png)
 
 ![Color map, front](splat_parts_multiview_color.png)
 
 ![Color map, back](splat_parts_multiview_color_back.png)
 
+![Color map from the top views](splat_parts_multiview_color_top.png)
+
 ### Coverage
 
-| Measurement | Front-only (v2) | 6-view masks | 6-view + completion |
+| Measurement | Front-only (v2) | 6-view masks | 10-view + completion |
 |---|---:|---:|---:|
-| Masks per view | 12 (1 view) | 16 | 16 |
-| Proposals / clusters | 12 | 91 / 53 | 91 / 53 |
-| Parts | 11 | 53 | **63** |
+| Views x masks | 1 x 12 | 6 x 16 | **10 x 16** |
+| Proposals / clusters | 12 | 91 / 53 | **151 / 64** |
+| Parts | 11 | 53 | **67** |
 | Labeled gaussians | 28.8% | 81.9% | **100%** |
 | Base layer | 71.2% | 18.1% | **0%** |
-| Evidence | 100% masks | 100% masks | 81.9% masks + 9.2% patches + 8.9% nearest |
+| Evidence | 100% masks | 100% masks | **92.8% masks + 2.4% patches + 4.8% nearest** |
 | Recomposite PSNR | 84.97 dB | 95.82 dB | 120.00 dB |
-| Runtime | 1.4 s | 27 s cold | 27.5 s cold, 6.6 s warm |
+| Runtime | 1.4 s | 27 s cold | 184 s cold, 10 s warm |
 
-The final 18% is closed in two steps:
+The last 7.2% is closed in two steps:
 
-1. **Whole-object remainders (9.2%).** SAM's largest mask in each view covers
+1. **Whole-object remainders (2.4%).** SAM's largest mask in each view covers
    the whole silhouette; after subtracting every real part, what remains is
-   *visible surface no part claimed* (plain lid exterior, big wood faces). Split
-   that remainder into 3D connected patches and keep patches >= 800 gaussians.
-   Ten such patches appear in the atlas as `silo` parts.
-2. **Nearest-label inheritance (8.9%).** Whatever no view saw - inner faces,
-   undersides, occluded pockets - takes the label of the nearest labeled
-   gaussian. This is a completion heuristic, not evidence; the provenance split
-   above keeps it honest.
+   *visible surface no part claimed*. Split it into 3D connected patches and
+   keep patches >= 800 gaussians. Four such patches appear as `silo` parts.
+2. **Nearest-label inheritance (4.8%).** Whatever no view saw - inner faces,
+   deep occluded pockets - takes the label of its nearest labeled gaussian.
+   This is a completion heuristic, not evidence.
 
-"100% labeled" is not "100% seen": 81.9% is direct SAM evidence, 9.2% is
-visible-but-unproposed surface, 8.9% is inherited. All three are reported in
-`report.json` as `provenance_fraction`.
+"100% labeled" is not "100% seen": 95.2% is backed by a rendered view, 4.8% is
+inherited. `report.json` records the split as `provenance_fraction`.
+
+### What added the most coverage
+
+| Change | Direct (mask) | Framework |
+|---|---:|---|
+| 6 views, 10 masks, no completion | 64.8% | v3 first pass |
+| 6 views, 16 masks | 81.9% | more masks beat filling |
+| 10 views (add top + underside) | **92.8%** | lid exterior and underside claimed |
+
+The two top views (elev 55) own the lid's outer face; the two underside views
+(elev -35) claim the chest bottom. Those were the bulk of the old inheritance
+share, which fell from 8.9% to 4.8%.
+
+### Boundary cleanup
+
+Multi-view lifts put slightly different gaussians on each side of a boundary,
+so raw labels speckle. A **3D mode filter** over the kNN graph (k=12, two
+passes, the gaussian's own label counted 3x) changes ~59k labels (22%) and
+turns the speckle into clean borders without eroding straps or rivets. One
+pass at k=8 was not enough; three passes looked the same as two.
 
 ### What was tried for the last gap
 
 - **2D Voronoi expansion of the masks** inside the silhouette (grow 48 px,
   nearest-mask fill). It raised direct coverage, but overlapping masks from
-  different views then fought over the same gaussians, and every 2D boundary
-  became per-gaussian speckle. Dropped: the 3D nearest pass gives cleaner
-  boundaries and the same 100%.
+  different views fought over the same gaussians, and every 2D boundary became
+  per-gaussian speckle. Dropped in favour of the 3D nearest pass.
 - **Whole-object masks as parts without splitting.** One view's remainder was
   26.6k gaussians (a catch-all shell). Splitting it into connected patches cut
-  the largest visible-surface part to a coherent region and removed the junk
-  ones.
+  the largest visible-surface part to a coherent region and removed the junk.
 - **No whole-object caps.** Allowing the whole-object mask to merge like any
   other proposal creates a transitive 145k "whole chest" blob. Capping
   proposals and merged clusters at 30% of the gaussians prevents it.
+- **Loose fusion (3D IoU 0.12).** One cluster swallowed the whole lid, losing
+  rim vs wood. 0.2 keeps the pieces separate.
 
 ### Merge threshold is the tuning knob
 
-Measured with 10 masks/view and no completion:
+Measured with 10 masks/view, 6 views and no completion:
 
 | 3D IoU | Clusters | Parts | Base | Note |
 |---:|---:|---:|---:|---|
@@ -103,23 +124,27 @@ strict threshold duplicates parts; a loose one chains them into blobs.
 ### Findings
 
 - **Multi-view turns the base into parts.** Back panels, back straps, hinge
-  plates, lid exterior and rim halves all become their own pieces.
+  plates, lid exterior, interior and underside all become their own pieces.
 - **These are surface patches, not solids.** The lid rim's front and back faces
   are separate parts; a lift only sees one surface per view. A physical part
   needs a thickness merge or a 3D-native grouping.
-- **More masks beat clever filling.** Going from 10 to 16 masks/view raised
-  direct coverage from 64.8% to 81.9% and made every completion heuristic
-  smaller. SAM candidates per view were 20-40, so the cap was the limit.
-- **Fusion is cheap.** The 6-view split is 6.6 s once masks exist; SAM is the
-  only slow stage (~3.8 s/view at 32 points/side).
+- **Top and bottom views are the cheapest coverage win.** Six azimuths at one
+  elevation leave the lid's outer face and the chest bottom unseen; two views
+  at elev +55 and two at -35 claim them.
+- **More masks beat clever filling.** Every extra real mask shrinks the
+  completion heuristic; SAM had 20-40 candidates per view, so the cap was the
+  limit.
+- **Fusion is cheap.** The 10-view split is ~10 s once masks exist; SAM is the
+  only slow stage (~4 s/view at 32 points/side).
 
 Script: `tests/proto_splat_parts_multiview.py` (env: `REUSE_MASKS=1`,
-`MERGE_IOU`, `MIN_PART_PTS`, `GROW_PX`, `MAX_PER_VIEW`, `POINTS_PER_SIDE`,
-`RUN`). Outputs: `output/splat_parts/multiview/` (`atlas.png`, `color_*.png`,
+`VIEWS="az:elev,..."`, `MERGE_IOU`, `MIN_PART_PTS`, `GROW_PX`, `MAX_PER_VIEW`,
+`POINTS_PER_SIDE`, `SMOOTH`, `SMOOTH_K`, `SMOOTH_ITERS`, `RUN`, `CHEST`).
+Outputs: `output/splat_parts/multiview/` (`atlas.png`, `color_*.png`,
 `views.png`, `part_XX.ply`, `report.json`, `masks/*.npy`).
 
 The shipped v2 node is still single-view and keeps its base layer; this
-pipeline stays a prototype until a node wraps SAM plus the six renders.
+pipeline stays a prototype until a node wraps SAM plus the ten renders.
 
 ## v4: Per-part recreation (Flux 2 + TripoSplat, working, 2026-11-30)
 

@@ -19,8 +19,24 @@ from PIL import Image
 
 BASE = "http://127.0.0.1:8188"
 COMFY = r"D:\ComfyUIPortable\ComfyUI"
-CHEST = os.path.join(COMFY, "output", "3d", "ComfyUI_TripoSplat_00001_.ply")
-MV = os.path.join(COMFY, "output", "splat_parts", "multiview_v4")
+def _asset(name):
+    for d in ("output", "output254"):
+        p = os.path.join(COMFY, d, "3d", name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(COMFY, "output", "3d", name)
+
+
+def _run_dir(name):
+    for d in ("output", "output254"):
+        p = os.path.join(COMFY, d, "splat_parts", name)
+        if os.path.isdir(p):
+            return p
+    return os.path.join(COMFY, "output", "splat_parts", name)
+
+
+CHEST = os.environ.get("CHEST") or _asset("ComfyUI_TripoSplat_00001_.ply")
+MV = _run_dir("multiview_v4")
 
 POS = ("an ornate antique brass corner bracket for a treasure chest, engraved "
        "scrollwork, two round rivets, isolated on pure white background, product "
