@@ -20,6 +20,10 @@ coherent back, sides, lid exterior, interior and underside (TripoSplat
 synthesizes them from the single input image), so the base is mostly **unseen
 surface**, not hidden geometry.
 
+**The kept result is the seed-and-fill split below (11 pieces, 100% covered).**
+The 67-part multi-view atlas that follows is the exploration that led there; it
+covers everything but shatters pieces, so it is not the recommended output.
+
 Approach:
 
 ```text
@@ -71,6 +75,47 @@ The last 7.2% is closed in two steps:
 
 "100% labeled" is not "100% seen": 95.2% is backed by a rendered view, 4.8% is
 inherited. `report.json` records the split as `provenance_fraction`.
+
+### The split we kept: 11 good pieces, 100% covered
+
+The 67-part atlas above reaches 100% but **fragments physical pieces** - straps
+split into strips, plates into slivers. The front-view pass produced clean,
+whole pieces, so the kept split starts from those 11 pieces and fills the rest
+without inventing new parts:
+
+```text
+front masks -> the 11 visible parts (same masks/order as the v2 node)
+hidden gaussians -> the part whose silhouette pixel they project into
+outside every mask -> nearest part
+```
+
+| | Value |
+|---|---:|
+| Parts | **11** |
+| Visible mask evidence | 29.3% |
+| Hidden, assigned by mask silhouette | 53.3% |
+| Outside all masks, nearest part | 17.3% |
+| Total labeled | **100%** |
+| Runtime | 3.4 s (masks cached) |
+
+"Hidden" means the gaussian is behind a part's silhouette from the front
+camera; it joins that part, so a board's back face and the volume behind it
+stay with the board. The atlas thumbnails render only a part's front-visible
+gaussians, so each thumbnail looks like the original clean piece even though
+the stored PLY is the full column.
+
+![Kept split: 11 parts](splat_parts_seeded_atlas.png)
+
+![Kept split, front](splat_parts_seeded_color.png)
+
+![Kept split, back](splat_parts_seeded_color_back.png)
+
+![Kept split, top](splat_parts_seeded_color_top.png)
+
+The limit is honest: a single-view asset has no evidence for hidden geometry.
+The silhouette-column rule is a heuristic - the lid rim owns 129k gaussians
+because everything behind its ring joins it. Splitting hidden geometry
+properly needs multi-view input or 3D-native segmentation, not more SAM masks.
 
 ### What added the most coverage
 
