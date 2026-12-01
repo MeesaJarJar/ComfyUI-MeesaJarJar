@@ -328,7 +328,21 @@ Two nodes wrap the v2 pipeline, both under the `JarJar/3D` category:
 | Node | In | Out |
 |---|---|---|
 | `JarJar: SAM Auto Masks` | image, `model_name`, `points_per_side`, `pred_iou_thresh`, `stability_thresh`, `min_area_px`, `max_masks`, `nms_iou` | `masks` (MASK batch), `count`, `boxes_json`, `preview` |
-| `JarJar: Splat Part Split` | splat, `camera_info`, `masks`, `width`, `height`, `depth_tol`, `min_mask_px`, `min_part_pts`, `background` | `atlas`, `color_map`, `composite`, `parts_json`, `count` |
+| `JarJar: Splat Part Split` | splat, `camera_info`, `masks`, `width`, `height`, `depth_tol`, `min_mask_px`, `min_part_pts`, `completion`, `background` | `atlas`, `color_map`, `composite`, `parts_json`, `count` |
+
+`completion` (default `mask+nearest`) labels the rest of the splat instead of
+leaving a gray base:
+
+- **visible** - gaussians on the front surface under each mask (the v2 split);
+- **hidden** - gaussians behind a part's silhouette take that part, so a board's
+  back face and the volume behind it stay with the board;
+- **nearest** - anything outside every mask takes the nearest part.
+
+On the chest this gives **11 parts, 0 base, 100% labeled**: 29.3% visible,
+53.3% hidden silhouette, 17.3% nearest, PSNR 120 dB. `completion=off` restores
+the old base-layer behaviour and `nearest` skips the silhouette step. The atlas
+thumbnail renders only a part's front-visible gaussians, so a completed part
+looks like the original clean piece while its PLY keeps the full column.
 
 `Splat Part Split` writes `output/3d/splat_parts_<timestamp>/part_XX.ply`, one
 standard binary 3DGS file per part with every attribute preserved
@@ -340,10 +354,11 @@ and only moved to the GPU for the mask pass, so it does not hold ~2.9 GB of VRAM
 for the rest of the graph.
 
 Node run on the chest (768×768, 32 points/side, `max_masks` 12, `min_part_pts`
-800): **11 parts, base 186,721, recomposite PSNR 84.97 dB**, 1.4 s for the split.
-The color map covers the visible front cleanly; the gray base is the unseen
-back/sides/hidden shell. Every written part PLY round-trips through
-`JarJarSplatLoadPLY` with the same look as its atlas thumbnail.
+800, `completion=mask+nearest`): **11 parts, base 0, PSNR 95.82 dB**, 2.4 s for
+the split including all five renders. The color map covers the whole object -
+no gray base - while the atlas keeps the original 11 clean pieces. Every written
+part PLY round-trips through `JarJarSplatLoadPLY`; the PLY holds the full part
+column, the thumbnail holds only the mask's visible face.
 
 ![Node part atlas](splat_parts_node_atlas.png)
 

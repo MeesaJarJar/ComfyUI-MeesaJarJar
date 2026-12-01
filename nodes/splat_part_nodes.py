@@ -9,6 +9,9 @@ The SAM node needs `segment_anything` and a ViT checkpoint in
 `ComfyUI/models/sams/`. The split node uses the renderer's own projection and
 a front-depth test (the same idea as MeesaMultisMaker's SplatSelect.FromMask),
 then partitions by smallest mask first so nested masks resolve correctly.
+`completion` then labels the rest: hidden gaussians take the part whose mask
+they project into (a silhouette column), and anything outside every mask takes
+the nearest part. The base layer disappears unless completion is off.
 """
 
 import json
@@ -207,7 +210,9 @@ class JarJarSplatPartSplit(IO.ComfyNode):
                 "Lift SAM masks into 3D: keep every gaussian under each mask "
                 "that sits on the front depth surface, partition by smallest "
                 "mask, render an atlas/color map/composite, and write one PLY "
-                "per part."),
+                "per part. `completion` labels the rest of the splat: hidden "
+                "gaussians join the part whose mask they project into, then "
+                "the nearest part, so there is no gray base layer."),
             inputs=[
                 IO.Splat.Input("splat"),
                 IO.Load3DCamera.Input("camera_info"),
@@ -219,6 +224,12 @@ class JarJarSplatPartSplit(IO.ComfyNode):
                 IO.Int.Input("min_mask_px", default=200, min=16, max=20000, step=16, advanced=True),
                 IO.Int.Input("min_part_pts", default=800, min=0, max=100000, step=100,
                              tooltip="Parts with fewer lifted gaussians are folded back into the base layer."),
+                IO.Combo.Input("completion", options=["mask+nearest", "nearest", "off"],
+                               default="mask+nearest",
+                               tooltip="How to label the rest of the splat. mask+nearest: "
+                                       "hidden gaussians join the part whose mask they project "
+                                       "into, then the nearest part. nearest: nearest part only. "
+                                       "off: keep the unlabeled base layer."),
                 IO.Color.Input("background", default="#202020"),
             ],
             outputs=[
@@ -233,6 +244,7 @@ class JarJarSplatPartSplit(IO.ComfyNode):
     @classmethod
     def execute(cls, splat, camera_info, masks, width=768, height=768,
                 depth_tol=0.0025, min_mask_px=200, min_part_pts=800,
+                completion="mask+nearest",
                 background="#202020") -> IO.NodeOutput:
         if int(splat.positions.shape[0]) != 1:
             raise ValueError("JarJarSplatPartSplit supports batch size 1.")
@@ -281,6 +293,35 @@ class JarJarSplatPartSplit(IO.ComfyNode):
             keep |= labels == k
         labels[~keep] = -1
         base = np.flatnonzero(labels == -1)
+        source = np.zeros(n, np.uint8)
+        source[labels >= 0] = 1
+        prov = None
+
+        # ---- completion: label the rest of the splat instead of a base layer
+        if completion != "off" and len(base):
+            if completion == "mask+nearest":
+                owner = np.full((h, w), -1, np.int32)
+                for k in reversed(order):          # largest first, smaller overwrite
+                    owner[m_np[parts[k]["index"]] > 0.5] = k
+                own = owner[v.cpu().numpy(), u.cpu().numpy()]
+                ok_all = valid.cpu().numpy() & (own >= 0)
+                hit = base[ok_all[base]]
+                labels[hit] = own[hit]
+                source[hit] = 2
+
+            rest = np.flatnonzero(labels < 0)
+            if len(rest):
+                from scipy.spatial import cKDTree
+                lab = np.flatnonzero(labels >= 0)
+                tree = cKDTree(pos.detach().cpu().numpy()[lab])
+                _, j = tree.query(pos.detach().cpu().numpy()[rest], k=1)
+                labels[rest] = labels[lab[j]]
+                source[rest] = 3
+            base = np.flatnonzero(labels < 0)
+            prov = {"visible": int((source == 1).sum()),
+                    "hidden": int((source == 2).sum()),
+                    "nearest": int((source == 3).sum())}
+
         cols = _palette(len(order))
         bg = hex_to_rgb(background)
         # output folder + per-part PLYs
@@ -288,14 +329,23 @@ class JarJarSplatPartSplit(IO.ComfyNode):
                                "splat_parts_" + time.strftime("%Y%m%d_%H%M%S"))
         os.makedirs(out_dir, exist_ok=True)
         font = _font(13)
+        front_np = (z <= depth[v, u] + tol).cpu().numpy()
         thumbs = []
         paths = []
         for ci, k in enumerate(order):
             ids = np.flatnonzero(labels == k)
+            mask_px = m_np[parts[k]["index"]] > 0.5
+            inside_np = mask_px[v.cpu().numpy(), u.cpu().numpy()]
+            vis = ids[front_np[ids] & inside_np[ids]]   # only the mask's visible face
+            if len(vis) < 32:
+                vis = ids[front_np[ids]]
+            if len(vis) < 32:
+                vis = ids
             part = subset_splat(splat, ids)
-            img = _render_rgb(part, part.sh, camera_info, w, h, bg)
+            view_part = subset_splat(splat, vis)
+            img = _render_rgb(view_part, view_part.sh, camera_info, w, h, bg)
             im = Image.fromarray((img.clamp(0, 1).cpu().numpy() * 255).astype("uint8"))
-            uu, vv = u.cpu().numpy()[ids], v.cpu().numpy()[ids]
+            uu, vv = u.cpu().numpy()[vis], v.cpu().numpy()[vis]
             x0, x1 = int(max(0, uu.min() - 18)), int(min(w, uu.max() + 18))
             y0, y1 = int(max(0, vv.min() - 18)), int(min(h, vv.max() + 18))
             im = im.crop((x0, y0, x1, y1)).resize((280, 280), Image.LANCZOS)
@@ -313,7 +363,8 @@ class JarJarSplatPartSplit(IO.ComfyNode):
             with open(path, "wb") as fh:
                 fh.write(data)
             paths.append({"part": f"part_{ci:02d}", "mask_index": parts[k]["index"],
-                          "count": int(len(ids)), "path": path,
+                          "count": int(len(ids)), "visible": int(len(vis)),
+                          "path": path,
                           "bbox_px": [int(x0), int(y0), int(x1), int(y1)]})
         cols_n = 4
         rows = (len(thumbs) + cols_n - 1) // cols_n
@@ -341,8 +392,12 @@ class JarJarSplatPartSplit(IO.ComfyNode):
         b = comp_img.clamp(0, 1).cpu().numpy()
         psnr = 10 * math.log10(1.0 / max(float(((a - b) ** 2).mean()), 1e-12))
         payload = {"parts": paths, "base": int(len(base)), "psnr": psnr,
-                   "part_count": len(order), "out_dir": out_dir}
-        log.info("Splat Part Split: %d parts, base %d, PSNR %.2f dB", len(order), len(base), psnr)
+                   "part_count": len(order), "out_dir": out_dir,
+                   "completion": completion}
+        if prov:
+            payload["provenance"] = prov
+        log.info("Splat Part Split: %d parts, base %d, PSNR %.2f dB (completion=%s)",
+                 len(order), len(base), psnr, completion)
         to_img = lambda t: t.clamp(0, 1).cpu()[None]
         return IO.NodeOutput(
             to_img(color_img.new_tensor(np.asarray(atlas, np.float32) / 255.0)),

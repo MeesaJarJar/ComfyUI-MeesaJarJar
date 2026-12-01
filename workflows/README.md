@@ -7,7 +7,7 @@ use the menu: `Load` button -> `Load` -> pick the workflow file.
 4. `04_mesh_orient_preview.json` - load mesh -> Orient (rotate_x/y/z) -> 3D preview + image preview + framed camera.
 5. `05_audio_text_utils.json` - audio load/save chain, text list -> save text, range -> list item.
 6. `06_terrain_9slice.json` - seamless grass (256) -> pad to 512 -> inpaint dirt border -> 9-slice sample + save.
-7. `07_splat_parts_sam.json` - splat PLY -> Select View -> SAM Auto Masks (12 masks) -> Splat Part Split -> save view, SAM preview, part atlas, color map, recomposite. Writes one PLY per part under `output/3d/splat_parts_<timestamp>/`. Requires `models/sams/sam_vit_b_01ec64.pth` and the `segment_anything` package; the checkpoint path in the workflow points at the archived `output254/3d` copy of the chest.
+7. `07_splat_parts_sam.json` - splat PLY -> Select View -> SAM Auto Masks (12 masks) -> Splat Part Split -> save view, SAM preview, part atlas, color map, recomposite. `completion=mask+nearest` by default, so the color map has no gray base and the 11 parts cover 100%. Writes one PLY per part under `output/3d/splat_parts_<timestamp>/`. Requires `models/sams/sam_vit_b_01ec64.pth` and the `segment_anything` package; the checkpoint path in the workflow points at the archived `output254/3d` copy of the chest.
 All `EXAMPLE` / `D:\3DCATCHALL\example.ply` paths are placeholders: edit the
 path/folder widgets to point at real files before queueing.
 Workflows 03/04 need a real `.ply` / mesh file and (for 03) pymeshlab + xatlas installed.

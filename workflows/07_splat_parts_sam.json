@@ -421,6 +421,15 @@
      }
     },
     {
+     "name": "completion",
+     "type": "COMBO",
+     "link": null,
+     "localized_name": "completion",
+     "widget": {
+      "name": "completion"
+     }
+    },
+    {
      "name": "background",
      "type": "COLOR",
      "link": null,
@@ -477,6 +486,7 @@
     0.0025,
     200,
     800,
+    "mask+nearest",
     "#202020"
    ]
   },

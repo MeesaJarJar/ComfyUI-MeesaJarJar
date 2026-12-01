@@ -68,7 +68,7 @@ NODES = [
     (3, "JarJarSamAutoMasks", [820, 80], [340, 300],
      ["sam_vit_b_01ec64.pth", 32, 0.86, 0.90, 500, 12, 0.55]),
     (4, "JarJarSplatPartSplit", [1200, 80], [340, 320],
-     [768, 768, 0.0025, 200, 800, "#202020"]),
+     [768, 768, 0.0025, 200, 800, "mask+nearest", "#202020"]),
     (5, "SaveImage", [1580, 40], [340, 400], ["splat_parts/workflow_atlas"]),
     (6, "SaveImage", [1580, 470], [340, 400], ["splat_parts/workflow_color"]),
     (7, "SaveImage", [1580, 900], [340, 400], ["splat_parts/workflow_composite"]),
