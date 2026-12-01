@@ -1,0 +1,574 @@
+{
+ "last_node_id": 6,
+ "last_link_id": 5,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "JarJarSplatLoadPLY",
+   "pos": [
+    40,
+    80
+   ],
+   "size": [
+    360,
+    110
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "file_path",
+     "type": "STRING",
+     "link": null,
+     "localized_name": "file_path",
+     "widget": {
+      "name": "file_path"
+     }
+    },
+    {
+     "name": "max_points",
+     "type": "INT",
+     "link": null,
+     "localized_name": "max_points",
+     "widget": {
+      "name": "max_points"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "splat",
+     "type": "SPLAT",
+     "links": [
+      1
+     ],
+     "slot_index": 0
+    },
+    {
+     "name": "count",
+     "type": "INT",
+     "links": [],
+     "slot_index": 1
+    },
+    {
+     "name": "info",
+     "type": "STRING",
+     "links": [],
+     "slot_index": 2
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "JarJarSplatLoadPLY"
+   },
+   "widgets_values": [
+    "D:\\ComfyUIPortable\\ComfyUI\\output254\\3d\\ComfyUI_TripoSplat_00001_.ply",
+    0
+   ]
+  },
+  {
+   "id": 2,
+   "type": "JarJarSplatPartSplitMultiView",
+   "pos": [
+    440,
+    80
+   ],
+   "size": [
+    380,
+    620
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "splat",
+     "type": "SPLAT",
+     "link": 1,
+     "localized_name": "splat"
+    },
+    {
+     "name": "model_name",
+     "type": "COMBO",
+     "link": null,
+     "localized_name": "model_name",
+     "widget": {
+      "name": "model_name"
+     }
+    },
+    {
+     "name": "views",
+     "type": "INT",
+     "link": null,
+     "localized_name": "views",
+     "widget": {
+      "name": "views"
+     }
+    },
+    {
+     "name": "dome",
+     "type": "BOOLEAN",
+     "link": null,
+     "localized_name": "dome",
+     "widget": {
+      "name": "dome"
+     }
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "link": null,
+     "localized_name": "width",
+     "widget": {
+      "name": "width"
+     }
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "link": null,
+     "localized_name": "height",
+     "widget": {
+      "name": "height"
+     }
+    },
+    {
+     "name": "fov",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "fov",
+     "widget": {
+      "name": "fov"
+     }
+    },
+    {
+     "name": "elevation",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "elevation",
+     "widget": {
+      "name": "elevation"
+     }
+    },
+    {
+     "name": "distance_scale",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "distance_scale",
+     "widget": {
+      "name": "distance_scale"
+     }
+    },
+    {
+     "name": "points_per_side",
+     "type": "INT",
+     "link": null,
+     "localized_name": "points_per_side",
+     "widget": {
+      "name": "points_per_side"
+     }
+    },
+    {
+     "name": "pred_iou_thresh",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "pred_iou_thresh",
+     "widget": {
+      "name": "pred_iou_thresh"
+     }
+    },
+    {
+     "name": "stability_thresh",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "stability_thresh",
+     "widget": {
+      "name": "stability_thresh"
+     }
+    },
+    {
+     "name": "min_area_px",
+     "type": "INT",
+     "link": null,
+     "localized_name": "min_area_px",
+     "widget": {
+      "name": "min_area_px"
+     }
+    },
+    {
+     "name": "max_masks_per_view",
+     "type": "INT",
+     "link": null,
+     "localized_name": "max_masks_per_view",
+     "widget": {
+      "name": "max_masks_per_view"
+     }
+    },
+    {
+     "name": "nms_iou",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "nms_iou",
+     "widget": {
+      "name": "nms_iou"
+     }
+    },
+    {
+     "name": "depth_tol",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "depth_tol",
+     "widget": {
+      "name": "depth_tol"
+     }
+    },
+    {
+     "name": "merge_iou",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "merge_iou",
+     "widget": {
+      "name": "merge_iou"
+     }
+    },
+    {
+     "name": "contain_ratio",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "contain_ratio",
+     "widget": {
+      "name": "contain_ratio"
+     }
+    },
+    {
+     "name": "min_part_pts",
+     "type": "INT",
+     "link": null,
+     "localized_name": "min_part_pts",
+     "widget": {
+      "name": "min_part_pts"
+     }
+    },
+    {
+     "name": "complete",
+     "type": "BOOLEAN",
+     "link": null,
+     "localized_name": "complete",
+     "widget": {
+      "name": "complete"
+     }
+    },
+    {
+     "name": "background",
+     "type": "COLOR",
+     "link": null,
+     "localized_name": "background",
+     "widget": {
+      "name": "background"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "atlas",
+     "type": "IMAGE",
+     "links": [
+      2
+     ],
+     "slot_index": 0
+    },
+    {
+     "name": "color_map",
+     "type": "IMAGE",
+     "links": [
+      3
+     ],
+     "slot_index": 1
+    },
+    {
+     "name": "composite",
+     "type": "IMAGE",
+     "links": [
+      4
+     ],
+     "slot_index": 2
+    },
+    {
+     "name": "views",
+     "type": "IMAGE",
+     "links": [
+      5
+     ],
+     "slot_index": 3
+    },
+    {
+     "name": "parts_json",
+     "type": "STRING",
+     "links": [],
+     "slot_index": 4
+    },
+    {
+     "name": "count",
+     "type": "INT",
+     "links": [],
+     "slot_index": 5
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "JarJarSplatPartSplitMultiView"
+   },
+   "widgets_values": [
+    "sam_vit_b_01ec64.pth",
+    8,
+    false,
+    768,
+    768,
+    45.0,
+    12.0,
+    1.15,
+    24,
+    0.88,
+    0.92,
+    800,
+    8,
+    0.55,
+    0.0025,
+    0.3,
+    0.5,
+    2000,
+    true,
+    "#202020"
+   ]
+  },
+  {
+   "id": 3,
+   "type": "SaveImage",
+   "pos": [
+    860,
+    40
+   ],
+   "size": [
+    340,
+    400
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 2,
+     "localized_name": "images"
+    },
+    {
+     "name": "filename_prefix",
+     "type": "STRING",
+     "link": null,
+     "localized_name": "filename_prefix",
+     "widget": {
+      "name": "filename_prefix"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [],
+     "slot_index": 0
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SaveImage"
+   },
+   "widgets_values": [
+    "splat_mv/workflow_atlas"
+   ]
+  },
+  {
+   "id": 4,
+   "type": "SaveImage",
+   "pos": [
+    860,
+    470
+   ],
+   "size": [
+    340,
+    400
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 3,
+     "localized_name": "images"
+    },
+    {
+     "name": "filename_prefix",
+     "type": "STRING",
+     "link": null,
+     "localized_name": "filename_prefix",
+     "widget": {
+      "name": "filename_prefix"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [],
+     "slot_index": 0
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SaveImage"
+   },
+   "widgets_values": [
+    "splat_mv/workflow_color"
+   ]
+  },
+  {
+   "id": 5,
+   "type": "SaveImage",
+   "pos": [
+    860,
+    900
+   ],
+   "size": [
+    340,
+    400
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 4,
+     "localized_name": "images"
+    },
+    {
+     "name": "filename_prefix",
+     "type": "STRING",
+     "link": null,
+     "localized_name": "filename_prefix",
+     "widget": {
+      "name": "filename_prefix"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [],
+     "slot_index": 0
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SaveImage"
+   },
+   "widgets_values": [
+    "splat_mv/workflow_composite"
+   ]
+  },
+  {
+   "id": 6,
+   "type": "SaveImage",
+   "pos": [
+    1220,
+    40
+   ],
+   "size": [
+    340,
+    400
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 5,
+     "localized_name": "images"
+    },
+    {
+     "name": "filename_prefix",
+     "type": "STRING",
+     "link": null,
+     "localized_name": "filename_prefix",
+     "widget": {
+      "name": "filename_prefix"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [],
+     "slot_index": 0
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SaveImage"
+   },
+   "widgets_values": [
+    "splat_mv/workflow_views"
+   ]
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "SPLAT"
+  ],
+  [
+   2,
+   2,
+   0,
+   3,
+   0,
+   "IMAGE"
+  ],
+  [
+   3,
+   2,
+   1,
+   4,
+   0,
+   "IMAGE"
+  ],
+  [
+   4,
+   2,
+   2,
+   5,
+   0,
+   "IMAGE"
+  ],
+  [
+   5,
+   2,
+   3,
+   6,
+   0,
+   "IMAGE"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {},
+ "version": 0.4
+}

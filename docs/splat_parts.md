@@ -191,6 +191,54 @@ Outputs: `output/splat_parts/multiview/` (`atlas.png`, `color_*.png`,
 The shipped v2 node is still single-view and keeps its base layer; this
 pipeline stays a prototype until a node wraps SAM plus the ten renders.
 
+## v5: Multi-view part node (new, 2026-11-30)
+
+The single-view node cannot see the sides and back. `JarJar: Splat Part Split
+(Multi-View)` turns the prototype into a node: it renders N orbit views, runs
+SAM in each, lifts the masks, fuses them across views, and layers the result.
+
+```text
+8 orbit views (az 0..315, elev 12, fov 45, d = 1.15 * bbox diag)
+  -> SAM auto masks per view (24 points/side, <= 8-12 masks)
+  -> lift each mask on that view's front depth surface
+  -> fuse proposals: 3D IoU >= merge_iou OR containment >= contain_ratio
+     (merged clusters capped at 30% of the gaussians)
+  -> split each cluster into 3D-connected pieces (kNN graph, >= min_part_pts)
+  -> smallest-first layering, then nearest-part completion
+```
+
+![Multi-view views](splat_parts_mv_views.png)
+
+![Multi-view atlas (22 parts)](splat_parts_mv_atlas.png)
+
+![Multi-view color map](splat_parts_mv_color.png)
+
+### Presets
+
+| Preset | masks/view | merge_iou | contain | min_part_pts | Parts | Result |
+|---|---:|---:|---:|---:|---:|---|
+| Many pieces | 12 | 0.15 | 0.7 | 800 | 56 | covers everything, many duplicate surface patches |
+| **Balanced** | **8** | **0.30** | **0.50** | **2000** | **22** | coherent front/side pieces, few duplicates |
+
+Both at 8 views, 768², 24 points/side. Runtime ~28-34 s including SAM. The
+`views` sheet output shows the eight renders with their az/elev labels.
+
+Outputs: `atlas`, `color_map`, `composite`, `views`, `parts_json`, `count`;
+PLYs go to `output/3d/splat_mv_<timestamp>/`, one per part.
+
+### Limits
+
+- **Still surface patches.** The lid rim's front and back faces are separate
+  parts; merging them needs a solid/thickness pass.
+- **Duplicates across views.** Lowering `merge_iou` / raising `min_part_pts`
+  removes most, at the cost of folding small hardware into neighbours.
+- **Runtime scales with views × masks.** Eight views at 24 points/side is the
+  practical default on a 12 GB card.
+
+Workflow: `workflows/08_splat_parts_multiview.json`, installed as
+`JarJar Splat Parts Multi-View`. Builder/validator:
+`tests/build_splat_mv_workflow.py`.
+
 ## v4: Per-part recreation (Flux 2 + TripoSplat, working, 2026-11-30)
 
 The point of splitting is to be able to **replace one part** and keep the rest
