@@ -508,6 +508,12 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                                          "(wood / iron / brass) after fusion."),
                 IO.Int.Input("material_k", default=3, min=2, max=5, step=1, optional=True,
                              tooltip="Colour clusters per part when material_split is on."),
+                IO.Float.Input("azimuth_offset", default=0.0, min=-180.0, max=180.0,
+                               step=1.0, optional=True,
+                               tooltip="Rotate the whole ring of views around the object."),
+                IO.Float.Input("roll", default=0.0, min=-180.0, max=180.0,
+                               step=1.0, optional=True,
+                               tooltip="Camera roll (degrees) for every view."),
             ],
             outputs=[
                 IO.Image.Output(display_name="atlas"),
@@ -520,11 +526,11 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
         )
 
     @staticmethod
-    def _cam(az, el, center, radius, fov, dev):
+    def _cam(az, el, center, radius, fov, dev, roll=0.0):
         y, e = math.radians(az), math.radians(el)
         off = torch.tensor([math.sin(y) * math.cos(e), math.sin(e),
                             math.cos(y) * math.cos(e)], device=dev) * radius
-        return _lookat_camera_info(center + off, center, fov, dev)
+        return _lookat_camera_info(center + off, center, fov, dev, roll=float(roll))
 
     @classmethod
     def execute(cls, splat, model_name="sam_vit_b_01ec64.pth", views=8, dome=False,
@@ -535,6 +541,7 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                 color_tol=0.25,
                 min_part_pts=800, max_parts=0, complete=True,
                 material_split=False, material_k=3,
+                azimuth_offset=0.0, roll=0.0,
                 background="#202020") -> IO.NodeOutput:
         if int(splat.positions.shape[0]) != 1:
             raise ValueError("JarJarSplatPartSplitMultiView supports batch size 1.")
@@ -557,10 +564,12 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
         center = (mn + mx) * 0.5
         diag_w = float((mx - mn).norm())
         radius = 0.5 * diag_w / math.tan(math.radians(fov) / 2) * float(distance_scale)
-        cam_list = [(360.0 * i / int(views), float(elevation)) for i in range(int(views))]
+        cam_list = [((360.0 * i / int(views) + float(azimuth_offset)) % 360.0,
+                     float(elevation)) for i in range(int(views))]
         if dome:
             cam_list += [(45.0, 55.0), (225.0, 55.0), (90.0, -35.0), (270.0, -35.0)]
-        cams = [(az, el, cls._cam(az, el, center, radius, fov, dev)) for az, el in cam_list]
+        cams = [(az, el, cls._cam(az, el, center, radius, fov, dev, roll=roll))
+                for az, el in cam_list]
 
         bg = hex_to_rgb(background)
         pos_np = pos.detach().cpu().numpy()
@@ -692,7 +701,7 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
             for pi, c in enumerate(parts):
                 ids = np.flatnonzero(labels == pi)
                 cols = (sh[ids, 0, :] * _C0 + 0.5).clamp(0, 1).cpu().numpy()
-                if len(ids) < 2 * int(min_part_pts) or float(cols.std(0).max()) < 0.06:
+                if len(ids) < 2 * int(min_part_pts) or float(cols.std(0).max()) < 0.03:
                     new_labels[ids] = len(new_parts)
                     new_parts.append(c)
                     continue
@@ -705,7 +714,7 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                     continue
                 for ci in range(int(material_k)):
                     for comp in _split_components(ids[cl == ci], pos_np,
-                                                  max(int(min_part_pts), 32)):
+                                                  max(200, int(min_part_pts) // 4)):
                         new_labels[comp] = len(new_parts)
                         new_parts.append({**c, "ids": comp, "kind": "material"})
             labels = new_labels

@@ -223,6 +223,10 @@ SAM in each, lifts the masks, fuses them across views, and layers the result.
 Both at 8 views, 768², 24 points/side. Runtime ~28-34 s including SAM. The
 `views` sheet output shows the eight renders with their az/elev labels.
 
+Camera controls: `elevation` tilts the ring, `azimuth_offset` rotates the whole
+ring (default 0), `roll` rolls every camera, and `fov` / `distance_scale`
+frame it. `dome` appends two top (+55) and two underside (-35) views.
+
 **`max_parts` is the hard cap on the final output.** 0 = unlimited; otherwise the
 node keeps the N largest 3D-connected pieces after fusion and again after the
 material split, folding the rest into the nearest kept part (still 100% coverage
