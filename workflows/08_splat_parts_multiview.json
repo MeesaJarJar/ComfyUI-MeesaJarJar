@@ -250,6 +250,15 @@
      }
     },
     {
+     "name": "max_parts",
+     "type": "INT",
+     "link": null,
+     "localized_name": "max_parts",
+     "widget": {
+      "name": "max_parts"
+     }
+    },
+    {
      "name": "complete",
      "type": "BOOLEAN",
      "link": null,
@@ -336,6 +345,7 @@
     0.3,
     0.5,
     2000,
+    16,
     true,
     "#202020"
    ]

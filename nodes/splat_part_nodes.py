@@ -492,6 +492,9 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                 IO.Float.Input("contain_ratio", default=0.7, min=0.1, max=1.0, step=0.05,
                                tooltip="Also fuse when one proposal contains this much of another."),
                 IO.Int.Input("min_part_pts", default=800, min=0, max=100000, step=100),
+                IO.Int.Input("max_parts", default=0, min=0, max=256, step=1,
+                             tooltip="Keep at most this many parts (largest first); "
+                                     "0 = unlimited. Dropped pieces fold into the nearest kept part."),
                 IO.Boolean.Input("complete", default=True,
                                  tooltip="Give every remaining gaussian to its nearest part."),
                 IO.Color.Input("background", default="#202020"),
@@ -519,7 +522,7 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                 points_per_side=24, pred_iou_thresh=0.88, stability_thresh=0.92,
                 min_area_px=800, max_masks_per_view=12, nms_iou=0.55,
                 depth_tol=0.0025, merge_iou=0.15, contain_ratio=0.7,
-                min_part_pts=800, complete=True,
+                min_part_pts=800, max_parts=0, complete=True,
                 background="#202020") -> IO.NodeOutput:
         if int(splat.positions.shape[0]) != 1:
             raise ValueError("JarJarSplatPartSplitMultiView supports batch size 1.")
@@ -639,6 +642,14 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                                  "cam": proposals[b]["cam"]})
         clusters.sort(key=lambda c: len(c["ids"]))
 
+        # ---- optional total cap: keep the largest parts, fold the rest
+        n_clusters = len(clusters)
+        if int(max_parts) > 0 and len(clusters) > int(max_parts):
+            clusters = sorted(clusters, key=lambda c: len(c["ids"]), reverse=True)[:int(max_parts)]
+            clusters.sort(key=lambda c: len(c["ids"]))
+            log.info("Splat Part Split MV: capped %d pieces to %d parts",
+                     n_clusters, len(clusters))
+
         # ---- smallest-first layering
         labels = np.full(n, -1, np.int64)
         assigned = np.zeros(n, bool)
@@ -754,7 +765,8 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
         payload = {"parts": paths, "base": int(len(base)), "psnr": psnr,
                    "part_count": len(parts), "out_dir": out_dir,
                    "views": views_info, "proposals": p_count,
-                   "clusters": len(clusters), "merges": merges,
+                   "pieces": int(n_clusters), "clusters": len(clusters),
+                   "merges": merges, "max_parts": int(max_parts),
                    "merge_iou": float(merge_iou), "contain_ratio": float(contain_ratio),
                    "min_part_pts": int(min_part_pts), "completion": bool(complete)}
         if prov:

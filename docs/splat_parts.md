@@ -223,6 +223,13 @@ SAM in each, lifts the masks, fuses them across views, and layers the result.
 Both at 8 views, 768², 24 points/side. Runtime ~28-34 s including SAM. The
 `views` sheet output shows the eight renders with their az/elev labels.
 
+**`max_parts` is the hard total cap.** 0 = unlimited; otherwise the node keeps
+the N largest 3D-connected pieces and folds the rest into the nearest kept part
+(still 100% coverage when `complete` is on). This is the only setting that
+guarantees a ceiling: `max_masks_per_view` is per view, and a fused cluster can
+split into several connected pieces, so 4 views x 6 masks can still yield ~26
+parts. The shipped workflow uses `max_parts=16`.
+
 Outputs: `atlas`, `color_map`, `composite`, `views`, `parts_json`, `count`;
 PLYs go to `output/3d/splat_mv_<timestamp>/`, one per part.
 

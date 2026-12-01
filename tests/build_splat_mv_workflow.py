@@ -23,7 +23,7 @@ NODES = [
     (1, "JarJarSplatLoadPLY", [40, 80], [360, 110], [CHEST, 0]),
     (2, "JarJarSplatPartSplitMultiView", [440, 80], [380, 620], [
         "sam_vit_b_01ec64.pth", 8, False, 768, 768, 45.0, 12.0, 1.15,
-        24, 0.88, 0.92, 800, 8, 0.55, 0.0025, 0.3, 0.5, 2000, True, "#202020"]),
+        24, 0.88, 0.92, 800, 8, 0.55, 0.0025, 0.3, 0.5, 2000, 16, True, "#202020"]),
     (3, "SaveImage", [860, 40], [340, 400], ["splat_mv/workflow_atlas"]),
     (4, "SaveImage", [860, 470], [340, 400], ["splat_mv/workflow_color"]),
     (5, "SaveImage", [860, 900], [340, 400], ["splat_mv/workflow_composite"]),
