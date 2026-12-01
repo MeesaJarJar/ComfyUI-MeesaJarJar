@@ -250,15 +250,6 @@
      }
     },
     {
-     "name": "max_parts",
-     "type": "INT",
-     "link": null,
-     "localized_name": "max_parts",
-     "widget": {
-      "name": "max_parts"
-     }
-    },
-    {
      "name": "complete",
      "type": "BOOLEAN",
      "link": null,
@@ -274,6 +265,42 @@
      "localized_name": "background",
      "widget": {
       "name": "background"
+     }
+    },
+    {
+     "name": "max_parts",
+     "type": "INT",
+     "link": null,
+     "localized_name": "max_parts",
+     "widget": {
+      "name": "max_parts"
+     }
+    },
+    {
+     "name": "color_tol",
+     "type": "FLOAT",
+     "link": null,
+     "localized_name": "color_tol",
+     "widget": {
+      "name": "color_tol"
+     }
+    },
+    {
+     "name": "material_split",
+     "type": "BOOLEAN",
+     "link": null,
+     "localized_name": "material_split",
+     "widget": {
+      "name": "material_split"
+     }
+    },
+    {
+     "name": "material_k",
+     "type": "INT",
+     "link": null,
+     "localized_name": "material_k",
+     "widget": {
+      "name": "material_k"
      }
     }
    ],
@@ -345,9 +372,12 @@
     0.3,
     0.5,
     2000,
-    16,
     true,
-    "#202020"
+    "#202020",
+    16,
+    0.25,
+    true,
+    3
    ]
   },
   {

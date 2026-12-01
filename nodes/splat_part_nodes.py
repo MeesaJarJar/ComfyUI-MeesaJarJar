@@ -489,15 +489,25 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                                tooltip="Front-surface tolerance as a fraction of the bbox diagonal."),
                 IO.Float.Input("merge_iou", default=0.15, min=0.0, max=0.9, step=0.05,
                                tooltip="Fuse proposals whose 3D IoU reaches this."),
-                IO.Float.Input("contain_ratio", default=0.7, min=0.1, max=1.0, step=0.05,
-                               tooltip="Also fuse when one proposal contains this much of another."),
+                IO.Float.Input("contain_ratio", default=0.7, min=0.0, max=1.0, step=0.05,
+                               tooltip="Also fuse when one proposal contains this much of another. 0 disables containment merging (keeps nested parts separate)."),
                 IO.Int.Input("min_part_pts", default=800, min=0, max=100000, step=100),
-                IO.Int.Input("max_parts", default=0, min=0, max=256, step=1,
-                             tooltip="Keep at most this many parts (largest first); "
-                                     "0 = unlimited. Dropped pieces fold into the nearest kept part."),
                 IO.Boolean.Input("complete", default=True,
                                  tooltip="Give every remaining gaussian to its nearest part."),
                 IO.Color.Input("background", default="#202020"),
+                # new optional inputs stay at the END so older workflows keep their widget order
+                IO.Int.Input("max_parts", default=0, min=0, max=256, step=1,
+                             optional=True,
+                             tooltip="Keep at most this many parts (largest first); "
+                                     "0 = unlimited. Dropped pieces fold into the nearest kept part."),
+                IO.Float.Input("color_tol", default=0.25, min=0.0, max=1.0, step=0.05,
+                               optional=True,
+                               tooltip="Do not fuse proposals whose mean colour differs by more than this RGB distance. 0 disables the colour gate."),
+                IO.Boolean.Input("material_split", default=False, optional=True,
+                                 tooltip="Split each part into colour-coherent 3D-connected pieces "
+                                         "(wood / iron / brass) after fusion."),
+                IO.Int.Input("material_k", default=3, min=2, max=5, step=1, optional=True,
+                             tooltip="Colour clusters per part when material_split is on."),
             ],
             outputs=[
                 IO.Image.Output(display_name="atlas"),
@@ -522,7 +532,9 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                 points_per_side=24, pred_iou_thresh=0.88, stability_thresh=0.92,
                 min_area_px=800, max_masks_per_view=12, nms_iou=0.55,
                 depth_tol=0.0025, merge_iou=0.15, contain_ratio=0.7,
+                color_tol=0.25,
                 min_part_pts=800, max_parts=0, complete=True,
+                material_split=False, material_k=3,
                 background="#202020") -> IO.NodeOutput:
         if int(splat.positions.shape[0]) != 1:
             raise ValueError("JarJarSplatPartSplitMultiView supports batch size 1.")
@@ -591,7 +603,9 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                         continue
                     proposals.append({"view": vi, "az": az, "el": el, "cam": cam,
                                       "mask": mi, "ids": ids,
-                                      "area": int(m["area"])})
+                                      "area": int(m["area"]),
+                                      "color": (sh[ids, 0, :] * _C0 + 0.5)
+                                      .clamp(0, 1).mean(0).cpu().numpy()})
                     lifted += 1
                 views_info.append({"index": vi, "az": az, "elev": el,
                                    "masks": len(kept), "lifted": lifted})
@@ -613,11 +627,18 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
         contain = inter / np.maximum(np.minimum(sizes[:, None], sizes[None, :]), 1.0)
         uf = _UnionFind(p_count)
         chunk = sizes.astype(np.int64).tolist()
+        cols_p = np.stack([p["color"] for p in proposals], 0)
         merges = 0
         for i in range(p_count):
             for j in range(i + 1, p_count):
-                if iou[i, j] < float(merge_iou) and contain[i, j] < float(contain_ratio):
+                okiou = iou[i, j] >= float(merge_iou)
+                okcontain = (float(contain_ratio) > 0.0
+                             and contain[i, j] >= float(contain_ratio))
+                if not (okiou or okcontain):
                     continue
+                if float(color_tol) > 0.0:
+                    if float(np.linalg.norm(cols_p[i] - cols_p[j])) > float(color_tol):
+                        continue
                 ri, rj = uf.find(i), uf.find(j)
                 if ri == rj or chunk[ri] + chunk[rj] > 0.30 * n:
                     continue
@@ -663,6 +684,35 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
             parts.append(c)
         if not parts:
             raise ValueError("Every fused cluster fell below min_part_pts.")
+
+        # ---- optional material split: colour clusters -> connected pieces
+        if material_split:
+            n_before = len(parts)
+            new_parts, new_labels = [], np.full(n, -1, np.int64)
+            for pi, c in enumerate(parts):
+                ids = np.flatnonzero(labels == pi)
+                cols = (sh[ids, 0, :] * _C0 + 0.5).clamp(0, 1).cpu().numpy()
+                if len(ids) < 2 * int(min_part_pts) or float(cols.std(0).max()) < 0.06:
+                    new_labels[ids] = len(new_parts)
+                    new_parts.append(c)
+                    continue
+                try:
+                    from scipy.cluster.vq import kmeans2
+                    _, cl = kmeans2(cols, int(material_k), minit="++", seed=0)
+                except Exception:
+                    new_labels[ids] = len(new_parts)
+                    new_parts.append(c)
+                    continue
+                for ci in range(int(material_k)):
+                    for comp in _split_components(ids[cl == ci], pos_np,
+                                                  max(int(min_part_pts), 32)):
+                        new_labels[comp] = len(new_parts)
+                        new_parts.append({**c, "ids": comp, "kind": "material"})
+            labels = new_labels
+            parts = new_parts
+            if not parts:
+                raise ValueError("Material split removed every part. Raise material_k or lower min_part_pts.")
+            log.info("Material split: %d parts -> %d colour pieces", n_before, len(parts))
 
         source = np.ones(n, np.uint8) * (255 if complete else 0)
         source[labels < 0] = 0
@@ -768,7 +818,9 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                    "pieces": int(n_clusters), "clusters": len(clusters),
                    "merges": merges, "max_parts": int(max_parts),
                    "merge_iou": float(merge_iou), "contain_ratio": float(contain_ratio),
-                   "min_part_pts": int(min_part_pts), "completion": bool(complete)}
+                   "color_tol": float(color_tol),
+                   "min_part_pts": int(min_part_pts), "completion": bool(complete),
+                   "material_split": bool(material_split), "material_k": int(material_k)}
         if prov:
             payload["provenance"] = prov
         log.info("Splat Part Split MV: %d parts from %d proposals in %d views, "
