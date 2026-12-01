@@ -714,6 +714,20 @@ class JarJarSplatPartSplitMultiView(IO.ComfyNode):
                 raise ValueError("Material split removed every part. Raise material_k or lower min_part_pts.")
             log.info("Material split: %d parts -> %d colour pieces", n_before, len(parts))
 
+        # ---- final cap: max_parts is the total, even after material split
+        if int(max_parts) > 0 and len(parts) > int(max_parts):
+            keep = sorted(range(len(parts)),
+                          key=lambda i: int((labels == i).sum()), reverse=True)[:int(max_parts)]
+            remap = np.full(len(parts), -1, np.int64)
+            remap[keep] = np.arange(len(keep))
+            new_labels = np.full(n, -1, np.int64)
+            for old_i, new_i in enumerate(remap):
+                if new_i >= 0:
+                    new_labels[labels == old_i] = new_i
+            labels = new_labels
+            parts = [parts[i] for i in keep]
+            log.info("Splat Part Split MV: final cap kept %d parts", len(parts))
+
         source = np.ones(n, np.uint8) * (255 if complete else 0)
         source[labels < 0] = 0
         source[labels >= 0] = 1

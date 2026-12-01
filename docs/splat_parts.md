@@ -223,13 +223,12 @@ SAM in each, lifts the masks, fuses them across views, and layers the result.
 Both at 8 views, 768², 24 points/side. Runtime ~28-34 s including SAM. The
 `views` sheet output shows the eight renders with their az/elev labels.
 
-**`max_parts` is the hard cap on fused parts.** 0 = unlimited; otherwise the
-node keeps the N largest 3D-connected pieces and folds the rest into the nearest
-kept part (still 100% coverage when `complete` is on). `max_masks_per_view` is
-per view, and a fused cluster can split into several connected pieces, so 4
-views x 6 masks can still yield ~26 pieces. `max_parts` applies **before**
-`material_split`, so enabling material split can raise the final count above
-the cap.
+**`max_parts` is the hard cap on the final output.** 0 = unlimited; otherwise the
+node keeps the N largest 3D-connected pieces after fusion and again after the
+material split, folding the rest into the nearest kept part (still 100% coverage
+when `complete` is on). `max_masks_per_view` is per view, and a fused cluster can
+split into several connected pieces, so 4 views x 6 masks can still yield ~26
+pieces; `max_parts` is the only setting that guarantees the total.
 
 **Mixing materials in one part.** SAM masks often cover a whole face, so a part
 can contain wood, iron and brass. Three controls help:
